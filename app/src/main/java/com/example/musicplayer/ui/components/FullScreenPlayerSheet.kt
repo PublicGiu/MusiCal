@@ -293,7 +293,11 @@ fun FullScreenPlayerSheet(
             if (pagerState.currentPage != currentQueueIndex) {
                 isProgrammaticScroll = true
                 try {
-                    pagerState.animateScrollToPage(currentQueueIndex)
+                    if (isLyricsViewActive) {
+                        pagerState.scrollToPage(currentQueueIndex)
+                    } else {
+                        pagerState.animateScrollToPage(currentQueueIndex)
+                    }
                 } finally {
                     isProgrammaticScroll = false
                 }
@@ -614,14 +618,16 @@ fun FullScreenPlayerSheet(
             Crossfade(
                 targetState = isLyricsViewActive,
                 animationSpec = tween(durationMillis = 220),
-                label = "lyricsCoverCrossfade"
+                label = "lyricsCoverCrossfade",
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(1f)
             ) { showLyrics ->
                 if (showLyrics) {
                     val noopLyricsDragState = rememberDraggableState {}
                     Box(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .aspectRatio(1f)
+                            .fillMaxSize()
                             .pointerInput(Unit) {
                                 awaitEachGesture {
                                     awaitFirstDown(pass = PointerEventPass.Initial, requireUnconsumed = false)
@@ -647,64 +653,69 @@ fun FullScreenPlayerSheet(
                         )
                     }
                 } else {
-                // 2. Copertina grande con HorizontalPager (finger-following fluido, animazione a molla e sincronizzazione reattiva)
-                HorizontalPager(
-                    state = pagerState,
-                    key = { page -> if (page in effectiveQueue.indices) "${effectiveQueue[page].id}_$page" else "$page" },
-                    beyondViewportPageCount = 1,
-                    pageSpacing = 16.dp,
-                    modifier = Modifier
-                        .fillMaxWidth(0.92f)
-                        .aspectRatio(1f)
-                        .graphicsLayer {
-                            scaleX = coverScale
-                            scaleY = coverScale
-                        }
-                ) { page ->
-                    val trackForPage = effectiveQueue.getOrNull(page)
-                    val coverImageRequest = remember(trackForPage?.albumArtUri) {
-                        trackForPage?.albumArtUri?.let { uri ->
-                            ImageRequest.Builder(context)
-                                .data(uri)
-                                .size(800)
-                                .precision(Precision.INEXACT)
-                                .allowHardware(true)
-                                .crossfade(true)
-                                .build()
-                        }
-                    }
+                    // 2. Copertina grande con HorizontalPager centrata in un contenitore 1:1 stabile
                     Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .clip(RoundedCornerShape(24.dp)),
+                        modifier = Modifier.fillMaxSize(),
                         contentAlignment = Alignment.Center
                     ) {
-                        var isImageError by remember(trackForPage?.id, trackForPage?.albumArtUri) { mutableStateOf(false) }
-
-                        if (coverImageRequest != null && !isImageError) {
-                            AsyncImage(
-                                model = coverImageRequest,
-                                contentDescription = stringResource(R.string.album_cover_content_desc, trackForPage?.title ?: ""),
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize(),
-                                onError = { isImageError = true }
-                            )
-                        } else {
-                            Surface(
-                                modifier = Modifier.fillMaxSize(),
-                                color = Color.White.copy(alpha = 0.1f)
+                        HorizontalPager(
+                            state = pagerState,
+                            key = { page -> if (page in effectiveQueue.indices) "${effectiveQueue[page].id}_$page" else "$page" },
+                            beyondViewportPageCount = 1,
+                            pageSpacing = 16.dp,
+                            modifier = Modifier
+                                .fillMaxWidth(0.92f)
+                                .aspectRatio(1f)
+                                .graphicsLayer {
+                                    scaleX = coverScale
+                                    scaleY = coverScale
+                                }
+                        ) { page ->
+                            val trackForPage = effectiveQueue.getOrNull(page)
+                            val coverImageRequest = remember(trackForPage?.albumArtUri) {
+                                trackForPage?.albumArtUri?.let { uri ->
+                                    ImageRequest.Builder(context)
+                                        .data(uri)
+                                        .size(800)
+                                        .precision(Precision.INEXACT)
+                                        .allowHardware(true)
+                                        .crossfade(true)
+                                        .build()
+                                }
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .clip(RoundedCornerShape(24.dp)),
+                                contentAlignment = Alignment.Center
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.MusicNote,
-                                    contentDescription = null,
-                                    tint = Color.White.copy(alpha = 0.5f),
-                                    modifier = Modifier.padding(48.dp)
-                                )
+                                var isImageError by remember(trackForPage?.id, trackForPage?.albumArtUri) { mutableStateOf(false) }
+
+                                if (coverImageRequest != null && !isImageError) {
+                                    AsyncImage(
+                                        model = coverImageRequest,
+                                        contentDescription = stringResource(R.string.album_cover_content_desc, trackForPage?.title ?: ""),
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize(),
+                                        onError = { isImageError = true }
+                                    )
+                                } else {
+                                    Surface(
+                                        modifier = Modifier.fillMaxSize(),
+                                        color = Color.White.copy(alpha = 0.1f)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.MusicNote,
+                                            contentDescription = null,
+                                            tint = Color.White.copy(alpha = 0.5f),
+                                            modifier = Modifier.padding(48.dp)
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
                 }
-            }
             }
 
             Spacer(modifier = Modifier.weight(1f))

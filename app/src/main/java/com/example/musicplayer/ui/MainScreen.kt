@@ -38,6 +38,7 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -49,6 +50,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -116,19 +118,25 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import com.example.musicplayer.R
 import com.example.musicplayer.data.Album
 import com.example.musicplayer.data.AudioTrack
@@ -172,7 +180,7 @@ import com.example.musicplayer.ui.components.UpdateAvailableDialog
 import com.example.musicplayer.ui.components.extractAlphabeticalHeader
 import com.example.musicplayer.ui.components.rememberCollapsingScrollConnection
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun MainScreen(
     viewModel: MusicViewModel,
@@ -318,7 +326,21 @@ fun MainScreen(
     }
     var isHeaderCompact by remember { mutableStateOf(false) }
     var isSearchExpandedInCompact by remember { mutableStateOf(false) }
+    var isSearchFocused by remember { mutableStateOf(false) }
     val searchFocusRequester = remember { FocusRequester() }
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val localView = LocalView.current
+    val isImeVisible = WindowInsets.isImeVisible
+    val dismissSearchKeyboard: () -> Unit = remember(keyboardController, context, localView, focusManager) {
+        {
+            keyboardController?.hide()
+            (context as? Activity)?.window?.let { window ->
+                WindowCompat.getInsetsController(window, localView).hide(WindowInsetsCompat.Type.ime())
+            }
+            focusManager.clearFocus()
+        }
+    }
 
     LaunchedEffect(selectedAlbum, selectedPlaylist) {
         if (selectedAlbum != null || selectedPlaylist != null) {
@@ -502,10 +524,11 @@ fun MainScreen(
 
     val currentAlbumsState by rememberUpdatedState(albums)
     val currentSearchQueryState by rememberUpdatedState(searchQuery)
-    val handleNavigateTrackAlbum: (AudioTrack) -> Unit = remember(viewModel) {
+    val handleNavigateTrackAlbum: (AudioTrack) -> Unit = remember(viewModel, dismissSearchKeyboard) {
         { track ->
             val targetAlbum = currentAlbumsState.findAlbumForTrack(track)
             if (targetAlbum != null) {
+                dismissSearchKeyboard()
                 if (currentSearchQueryState.isNotBlank()) {
                     viewModel.onSearchQueryChanged("")
                 }
@@ -533,25 +556,47 @@ fun MainScreen(
         }
     }
 
-    // Gestione tasto indietro: quando la musica è attiva sulla schermata radice sposta il task in background
-    // invece di far invocare finish() ad Android e distruggere il MusicViewModel / PlaybackService.
-    BackHandler(enabled = showFullScreenPlayer || selectedArtistForSheet != null || isSearchExpandedInDetail || isSearchExpandedInCompact || searchQuery.isNotBlank() || selectedAlbum != null || selectedPlaylist != null || selectedTabIndex != 0 || isPlaying) {
+    // Gestione tasto indietro:
+    // - Se la tastiera è aperta durante la ricerca, la prima pressione chiude solo la tastiera restando nei risultati.
+    // - Quando la musica è attiva sulla schermata radice sposta il task in background invece di invocare finish().
+    val isSearchKeyboardOpen = isImeVisible &&
+        (isSearchFocused || searchQuery.isNotBlank() || isSearchExpandedInCompact || isSearchExpandedInDetail)
+    BackHandler(
+        enabled = isSearchKeyboardOpen ||
+            showFullScreenPlayer ||
+            selectedArtistForSheet != null ||
+            isSearchExpandedInDetail ||
+            isSearchExpandedInCompact ||
+            searchQuery.isNotBlank() ||
+            selectedAlbum != null ||
+            selectedPlaylist != null ||
+            selectedTabIndex != 0 ||
+            isPlaying
+    ) {
         when {
             showFullScreenPlayer -> showFullScreenPlayer = false
             selectedArtistForSheet != null -> selectedArtistForSheet = null
+            isSearchKeyboardOpen -> {
+                dismissSearchKeyboard()
+            }
             isSearchExpandedInDetail -> {
+                dismissSearchKeyboard()
                 isSearchExpandedInDetail = false
                 if (searchQuery.isNotBlank()) {
                     viewModel.onSearchQueryChanged("")
                 }
             }
             isSearchExpandedInCompact -> {
+                dismissSearchKeyboard()
                 isSearchExpandedInCompact = false
                 if (searchQuery.isNotBlank()) {
                     viewModel.onSearchQueryChanged("")
                 }
             }
-            searchQuery.isNotBlank() -> viewModel.onSearchQueryChanged("")
+            searchQuery.isNotBlank() -> {
+                dismissSearchKeyboard()
+                viewModel.onSearchQueryChanged("")
+            }
             selectedAlbum != null -> {
                 selectedAlbum = null
                 isSearchExpandedInDetail = false
@@ -1102,7 +1147,8 @@ fun MainScreen(
                                     .fillMaxWidth()
                                     .height(42.dp)
                                     .padding(horizontal = 16.dp, vertical = 2.dp)
-                                    .focusRequester(searchFocusRequester),
+                                    .focusRequester(searchFocusRequester)
+                                    .onFocusChanged { isSearchFocused = it.isFocused },
                                 singleLine = true,
                                 textStyle = MaterialTheme.typography.bodyMedium.copy(
                                     color = MaterialTheme.colorScheme.onSurface
@@ -1146,7 +1192,10 @@ fun MainScreen(
                                                 }
                                             } else if (isDetailOpen && isSearchExpandedInDetail) {
                                                 IconButton(
-                                                    onClick = { isSearchExpandedInDetail = false },
+                                                    onClick = {
+                                                        dismissSearchKeyboard()
+                                                        isSearchExpandedInDetail = false
+                                                    },
                                                     modifier = Modifier.size(28.dp)
                                                 ) {
                                                     Icon(
@@ -1157,7 +1206,10 @@ fun MainScreen(
                                                 }
                                             } else if (isHeaderCompact && isSearchExpandedInCompact) {
                                                 IconButton(
-                                                    onClick = { isSearchExpandedInCompact = false },
+                                                    onClick = {
+                                                        dismissSearchKeyboard()
+                                                        isSearchExpandedInCompact = false
+                                                    },
                                                     modifier = Modifier.size(28.dp)
                                                 ) {
                                                     Icon(
@@ -1292,10 +1344,12 @@ fun MainScreen(
                                         viewModel.playTrack(track)
                                     },
                                     onAlbumClick = { album ->
+                                        dismissSearchKeyboard()
                                         selectedAlbum = album
                                         viewModel.onSearchQueryChanged("")
                                     },
                                     onPlaylistClick = { playlist ->
+                                        dismissSearchKeyboard()
                                         selectedPlaylist = playlist
                                         viewModel.onSearchQueryChanged("")
                                     },
@@ -1315,7 +1369,10 @@ fun MainScreen(
                                     onChangePlaylistCoverClick = handleChangePlaylistCover,
                                     onRemovePlaylistCoverClick = handleRemovePlaylistCover,
                                     onAutoTagTrackClick = { viewModel.startTrackEnrichment(it) },
-                                    onArtistClick = { artist -> selectedArtistForSheet = artist },
+                                    onArtistClick = { artist ->
+                                        dismissSearchKeyboard()
+                                        selectedArtistForSheet = artist
+                                    },
                                     onTrackAlbumClick = handleNavigateTrackAlbum
                                 )
                             }

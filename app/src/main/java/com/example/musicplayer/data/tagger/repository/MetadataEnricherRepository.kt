@@ -171,15 +171,16 @@ class MetadataEnricherRepository(
                 val hasValidArtistForUnreleased = preservedAlbumArtist.isNotBlank() &&
                     !QuerySanitizer.isArtistUnknownOrDirty(preservedAlbumArtist)
                 val rawLowerAlbum = track.album.trim().lowercase(java.util.Locale.ROOT)
+                val isLocalAlbumGeneric = isGenericAlbum(track.album, preservedArtist, preservedAlbumArtist)
                 val shouldAssignUnreleasedAlbum = hadSuccessfulDeezerQuery && hasValidArtistForUnreleased && (
-                    isGenericAlbum(track.album) ||
+                    isLocalAlbumGeneric ||
                         track.album.contains("(Brani singoli)") ||
                         isUnreleasedAlbumTitle(track.album) ||
                         rawLowerAlbum in PLATFORM_OR_LEAK_ALBUM_NAMES
                     )
                 val resolvedFallbackAlbum = when {
                     shouldAssignUnreleasedAlbum -> UNRELEASED_ALBUM_TITLE
-                    options.normalizeAlbum && !isGenericAlbum(track.album) -> QuerySanitizer.normalizeAlbumTitle(track.album)
+                    options.normalizeAlbum && !isLocalAlbumGeneric -> QuerySanitizer.normalizeAlbumTitle(track.album)
                     else -> track.album
                 }
                 val fallbackMetadata = EnrichedMetadata(
@@ -235,7 +236,9 @@ class MetadataEnricherRepository(
             val (cleanArtist, cleanTitle) = QuerySanitizer.getEffectiveSearchTerms(track)
             val durationSec = if (track.duration > 0) track.duration / 1000 else null
             val albumParam = track.album.takeIf {
-                !isGenericAlbum(it) && !it.contains("(Brani singoli)") && !isUnreleasedAlbumTitle(it)
+                !isGenericAlbum(it, track.artist, track.albumArtist) &&
+                    !it.contains("(Brani singoli)") &&
+                    !isUnreleasedAlbumTitle(it)
             }
 
             // 1. Tentativo diretto su LRCLIB con i termini sanitizzati
@@ -590,7 +593,8 @@ class MetadataEnricherRepository(
         val actualSec = if (track.duration > 0) track.duration / 1000 else null
         val isLocalTitleClean = !QuerySanitizer.isTitleUnknownOrDirty(track.title, track.displayName, track.artist, track.albumArtist)
         val isLocalArtistUnknown = QuerySanitizer.isArtistUnknownOrDirty(track.artist) && cleanArtist.isBlank()
-        val hasKnownLocalAlbum = !isGenericAlbum(track.album) && !track.album.contains("(Brani singoli)")
+        val hasKnownLocalAlbum = !isGenericAlbum(track.album, track.artist, track.albumArtist) &&
+            !track.album.contains("(Brani singoli)")
         val normalizedLocalAlbum = if (hasKnownLocalAlbum) QuerySanitizer.normalizeAlbumTitle(track.album) else ""
 
         // Filtra solo i candidati il cui titolo e artista sono effettivamente compatibili col brano cercato

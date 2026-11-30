@@ -19,6 +19,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.draggable
@@ -100,6 +101,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -124,10 +126,17 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupPositionProvider
+import androidx.compose.ui.window.PopupProperties
 import com.example.musicplayer.R
 import com.example.musicplayer.data.AppLanguage
 import com.example.musicplayer.data.backup.BackupErrorCode
@@ -1639,12 +1648,6 @@ private fun SectionLayoutRow(
     currentMode: SectionViewMode,
     onModeSelected: (SectionViewMode) -> Unit
 ) {
-    var rememberedGridMode by remember {
-        mutableStateOf(if (currentMode.isGrid) currentMode else SectionViewMode.GRID_2)
-    }
-    if (currentMode.isGrid && rememberedGridMode != currentMode) {
-        rememberedGridMode = currentMode
-    }
     var showGridSizePopup by remember { mutableStateOf(false) }
 
     Row(
@@ -1687,51 +1690,142 @@ private fun SectionLayoutRow(
                     label = stringResource(R.string.layout_mode_grid),
                     icon = Icons.Default.GridView,
                     onClick = {
-                        if (!currentMode.isGrid) {
-                            onModeSelected(rememberedGridMode)
-                        }
-                        showGridSizePopup = true
+                        showGridSizePopup = !showGridSizePopup
                     }
                 )
-                DropdownMenu(
-                    expanded = showGridSizePopup,
-                    onDismissRequest = { showGridSizePopup = false },
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    val gridSizes = listOf(
-                        SectionViewMode.GRID_2 to stringResource(R.string.layout_grid_2x2),
-                        SectionViewMode.GRID_3 to stringResource(R.string.layout_grid_3x3),
-                        SectionViewMode.GRID_4 to stringResource(R.string.layout_grid_4x4)
-                    )
-                    val activeGridMode = if (currentMode.isGrid) currentMode else SectionViewMode.GRID_2
-                    gridSizes.forEach { (gridMode, label) ->
-                        val isSizeSelected = activeGridMode == gridMode
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    text = label,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = if (isSizeSelected) FontWeight.Bold else FontWeight.Medium,
-                                    color = if (isSizeSelected) {
-                                        MaterialTheme.colorScheme.primary
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurface
-                                    },
-                                    textAlign = TextAlign.Center,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                            },
-                            onClick = {
+                if (showGridSizePopup) {
+                    GridSizeCompactPopup(
+                        currentMode = currentMode,
+                        onDismissRequest = { showGridSizePopup = false },
+                        onSelectSize = { gridMode ->
+                            showGridSizePopup = false
+                            if (currentMode != gridMode) {
                                 onModeSelected(gridMode)
-                                showGridSizePopup = false
-                            },
-                            modifier = Modifier.background(
+                            }
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GridSizeCompactPopup(
+    currentMode: SectionViewMode,
+    onDismissRequest: () -> Unit,
+    onSelectSize: (SectionViewMode) -> Unit
+) {
+    val density = LocalDensity.current
+    val verticalGapPx = with(density) { 6.dp.roundToPx() }
+    val screenMarginPx = with(density) { 12.dp.roundToPx() }
+
+    val positionProvider = remember(verticalGapPx, screenMarginPx) {
+        object : PopupPositionProvider {
+            override fun calculatePosition(
+                anchorBounds: IntRect,
+                windowSize: IntSize,
+                layoutDirection: LayoutDirection,
+                popupContentSize: IntSize
+            ): IntOffset {
+                val preferredX = if (layoutDirection == LayoutDirection.Ltr) {
+                    anchorBounds.right - popupContentSize.width
+                } else {
+                    anchorBounds.left
+                }
+                val maxX = (windowSize.width - popupContentSize.width - screenMarginPx)
+                    .coerceAtLeast(screenMarginPx)
+                val x = preferredX.coerceIn(screenMarginPx, maxX)
+
+                val belowY = anchorBounds.bottom + verticalGapPx
+                val y = if (belowY + popupContentSize.height <= windowSize.height - screenMarginPx) {
+                    belowY
+                } else {
+                    (anchorBounds.top - popupContentSize.height - verticalGapPx)
+                        .coerceAtLeast(screenMarginPx)
+                }
+                return IntOffset(x, y)
+            }
+        }
+    }
+
+    val enterAnim = remember { Animatable(0f) }
+    LaunchedEffect(Unit) {
+        enterAnim.animateTo(
+            targetValue = 1f,
+            animationSpec = tween(durationMillis = 120, easing = FastOutSlowInEasing)
+        )
+    }
+
+    val gridSizes = listOf(
+        SectionViewMode.GRID_2 to stringResource(R.string.layout_grid_2x2),
+        SectionViewMode.GRID_3 to stringResource(R.string.layout_grid_3x3),
+        SectionViewMode.GRID_4 to stringResource(R.string.layout_grid_4x4)
+    )
+
+    Popup(
+        popupPositionProvider = positionProvider,
+        onDismissRequest = onDismissRequest,
+        properties = PopupProperties(focusable = true)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            border = BorderStroke(
+                width = 1.dp,
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+            ),
+            shadowElevation = 3.dp,
+            tonalElevation = 1.dp,
+            modifier = Modifier.graphicsLayer {
+                val p = enterAnim.value
+                alpha = p
+                val s = 0.92f + 0.08f * p
+                scaleX = s
+                scaleY = s
+            }
+        ) {
+            Row(
+                modifier = Modifier.padding(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                gridSizes.forEach { (gridMode, label) ->
+                    val isSizeSelected = currentMode == gridMode
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(
                                 if (isSizeSelected) {
-                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
                                 } else {
                                     Color.Transparent
                                 }
                             )
+                            .then(
+                                if (isSizeSelected) {
+                                    Modifier.border(
+                                        width = 1.dp,
+                                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.75f),
+                                        shape = RoundedCornerShape(8.dp)
+                                    )
+                                } else {
+                                    Modifier
+                                }
+                            )
+                            .clickable { onSelectSize(gridMode) }
+                            .padding(horizontal = 11.dp, vertical = 5.dp)
+                    ) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = if (isSizeSelected) FontWeight.Bold else FontWeight.Medium,
+                            color = if (isSizeSelected) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
                         )
                     }
                 }

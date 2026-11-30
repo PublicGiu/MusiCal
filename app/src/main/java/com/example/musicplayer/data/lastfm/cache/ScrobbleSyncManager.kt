@@ -6,6 +6,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.util.Log
 import com.example.musicplayer.data.AudioTrack
+import com.example.musicplayer.data.isGenericAlbum
 import com.example.musicplayer.data.lastfm.LastFmClient
 import com.example.musicplayer.data.lastfm.LastFmSessionManager
 import kotlinx.coroutines.CoroutineScope
@@ -108,7 +109,11 @@ class ScrobbleSyncManager(
                 val entity = PendingScrobbleEntity(
                     artist = track.artist.trim(),
                     track = track.title.trim(),
-                    album = if (track.album.isNotBlank() && track.album != "Sconosciuto") track.album.trim() else "",
+                    album = if (track.album.isNotBlank() && !isGenericAlbum(track.album, track.artist, track.albumArtist)) {
+                        track.album.trim()
+                    } else {
+                        ""
+                    },
                     timestamp = timestampSeconds
                 )
                 pendingDao.insert(entity)

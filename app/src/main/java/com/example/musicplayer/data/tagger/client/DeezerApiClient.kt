@@ -95,67 +95,92 @@ class DeezerApiClient(
             val cleanAlbumTitle = QuerySanitizer.normalizeAlbumTitle(title).ifBlank { title.trim() }
             if (cleanAlbumTitle.isBlank()) return@withContext Result.success(null)
 
+            val isVariousArtistQuery = artist.trim().lowercase(java.util.Locale.ROOT) in
+                setOf("artisti vari", "various artists", "various", "va")
+            val hasValidArtist = !isVariousArtistQuery &&
+                artist.isNotBlank() &&
+                !QuerySanitizer.isArtistUnknownOrDirty(artist)
+
+            // Evita ricerche alla cieca quando l'artista è sconosciuto/assente
+            if (!hasValidArtist && !isVariousArtistQuery) {
+                return@withContext Result.success(null)
+            }
+
             val primaryArtist = QuerySanitizer.extractPrimaryArtistForSearch(artist)
                 .replace(",", " ")
                 .replace(Regex("""\s{2,}"""), " ")
                 .trim()
-            val query = buildString {
-                append(cleanAlbumTitle)
-                if (primaryArtist.isNotBlank()) {
-                    append(" ")
-                    append(primaryArtist)
+
+            val safeQuotedAlbum = cleanAlbumTitle.replace("\"", "").trim()
+            val safeQuotedArtist = primaryArtist.replace("\"", "").trim()
+            val queries = buildList {
+                if (hasValidArtist && safeQuotedAlbum.isNotBlank() && safeQuotedArtist.isNotBlank()) {
+                    add("album:\"$safeQuotedAlbum\" artist:\"$safeQuotedArtist\"")
                 }
-            }.trim()
+                val freeQuery = buildString {
+                    append(cleanAlbumTitle)
+                    if (primaryArtist.isNotBlank()) {
+                        append(" ")
+                        append(primaryArtist)
+                    }
+                }.trim()
+                if (freeQuery.isNotBlank()) {
+                    add(freeQuery)
+                }
+            }.distinct()
 
-            val encoded = URLEncoder.encode(query, "UTF-8")
-            val url = "$baseUrl/search/album?q=$encoded&limit=10"
-            val request = Request.Builder()
-                .url(url)
-                .header("User-Agent", userAgent)
-                .get()
-                .build()
+            var bestFallbackValidatedId: Long? = null
+            for (query in queries) {
+                val encoded = URLEncoder.encode(query, "UTF-8")
+                val url = "$baseUrl/search/album?q=$encoded&limit=10"
+                val request = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", userAgent)
+                    .get()
+                    .build()
 
-            client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) return@withContext Result.success(null)
-                val body = response.body?.string().orEmpty()
-                if (body.isBlank()) return@withContext Result.success(null)
+                client.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) return@use
+                    val body = response.body?.string().orEmpty()
+                    if (body.isBlank()) return@use
 
-                val json = JSONObject(body)
-                if (!json.has("data")) return@withContext Result.success(null)
-                val data = json.getJSONArray("data")
-                if (data.length() == 0) return@withContext Result.success(null)
+                    val json = JSONObject(body)
+                    if (!json.has("data")) return@use
+                    val data = json.getJSONArray("data")
+                    for (i in 0 until data.length()) {
+                        val item = data.getJSONObject(i)
+                        val id = item.getLong("id")
+                        val itemTitle = item.optString("title", "")
+                        val recType = item.optString("record_type", "")
+                        val itemArtist = item.optJSONObject("artist")?.optString("name", "").orEmpty()
 
-                val isArtistGenericOrVa = QuerySanitizer.isArtistUnknownOrDirty(artist) ||
-                    artist.trim().lowercase(java.util.Locale.ROOT) in setOf("artisti vari", "various artists", "various", "va")
-
-                var bestFallbackValidatedId: Long? = null
-                for (i in 0 until data.length()) {
-                    val item = data.getJSONObject(i)
-                    val id = item.getLong("id")
-                    val itemTitle = item.optString("title", "")
-                    val recType = item.optString("record_type", "")
-                    val itemArtist = item.optJSONObject("artist")?.optString("name", "").orEmpty()
-
-                    val titleMatches = QuerySanitizer.titlesMatch(
-                        cleanAlbumTitle,
-                        QuerySanitizer.normalizeAlbumTitle(itemTitle).ifBlank { itemTitle }
-                    )
-                    val itemArtistIsVa = itemArtist.trim().lowercase(java.util.Locale.ROOT) in setOf("artisti vari", "various artists", "various")
-                    val artistMatches = isArtistGenericOrVa ||
-                        itemArtistIsVa ||
-                        QuerySanitizer.artistsMatch(artist, itemArtist)
-
-                    if (titleMatches && artistMatches) {
-                        if (recType.equals("album", ignoreCase = true)) {
-                            return@withContext Result.success(id)
+                        val titleMatches = QuerySanitizer.titlesMatch(
+                            cleanAlbumTitle,
+                            QuerySanitizer.normalizeAlbumTitle(itemTitle).ifBlank { itemTitle }
+                        )
+                        val itemArtistIsVa = itemArtist.trim().lowercase(java.util.Locale.ROOT) in
+                            setOf("artisti vari", "various artists", "various")
+                        val artistMatches = when {
+                            hasValidArtist -> itemArtistIsVa || QuerySanitizer.artistsMatch(artist, itemArtist)
+                            isVariousArtistQuery -> itemArtistIsVa
+                            else -> false
                         }
-                        if (bestFallbackValidatedId == null) {
-                            bestFallbackValidatedId = id
+
+                        if (titleMatches && artistMatches) {
+                            if (recType.equals("album", ignoreCase = true)) {
+                                return@withContext Result.success(id)
+                            }
+                            if (bestFallbackValidatedId == null) {
+                                bestFallbackValidatedId = id
+                            }
                         }
                     }
                 }
-                Result.success(bestFallbackValidatedId)
+                if (bestFallbackValidatedId != null) {
+                    return@withContext Result.success(bestFallbackValidatedId)
+                }
             }
+            Result.success(bestFallbackValidatedId)
         } catch (e: Exception) {
             Result.failure(e)
         }

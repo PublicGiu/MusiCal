@@ -656,7 +656,7 @@ class ArtistInfoRepository(
             val item = data.optJSONObject(i) ?: continue
             val rawTitle = item.optString("title", "").trim()
             val norm = QuerySanitizer.normalizeAlbumTitle(rawTitle).ifBlank { rawTitle }
-            if (norm.isNotBlank() && !isGenericAlbum(norm)) {
+            if (norm.isNotBlank()) {
                 albums.add(norm)
             }
         }

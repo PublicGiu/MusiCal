@@ -307,4 +307,121 @@ class UnreleasedAlbumGroupingTest {
         assertEquals("Tyler, The Creator", enriched.albumArtist)
         assertEquals(2, enriched.trackNumber)
     }
+
+    @Test
+    fun `autotag supports real album literally named Sconosciuto and avoids blind match for unknown artist`() = runBlocking {
+        val mockClient = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                val path = chain.request().url.encodedPath
+                val q = URLDecoder.decode(chain.request().url.queryParameter("q").orEmpty(), "UTF-8")
+                val jsonBody = when {
+                    path == "/search/album" && q.contains("Sconosciuto", ignoreCase = true) ->
+                        """
+                        {
+                          "data": [
+                            {
+                              "id": 778899,
+                              "title": "Sconosciuto",
+                              "record_type": "album",
+                              "artist": { "name": "Silent Bob" }
+                            }
+                          ]
+                        }
+                        """.trimIndent()
+                    path == "/search" && q.contains("Silent Bob", ignoreCase = true) ->
+                        """
+                        {
+                          "data": [
+                            {
+                              "id": 554433,
+                              "title": "Sconosciuto",
+                              "title_short": "Sconosciuto",
+                              "duration": 192,
+                              "artist": { "name": "Silent Bob" },
+                              "album": {
+                                "id": 778899,
+                                "title": "Sconosciuto",
+                                "cover_xl": "https://example.com/sconosciuto.jpg"
+                              }
+                            }
+                          ]
+                        }
+                        """.trimIndent()
+                    path == "/album/778899" ->
+                        """
+                        {
+                          "id": 778899,
+                          "title": "Sconosciuto",
+                          "release_date": "2023-03-10",
+                          "record_type": "album",
+                          "artist": { "name": "Silent Bob" },
+                          "cover_xl": "https://example.com/sconosciuto.jpg",
+                          "genres": { "data": [ { "name": "Rap/Hip Hop" } ] },
+                          "tracks": {
+                            "data": [
+                              { "id": 554433, "title": "Sconosciuto", "track_position": 1, "disk_number": 1 }
+                            ]
+                          },
+                          "nb_tracks": 1
+                        }
+                        """.trimIndent()
+                    else -> """{"data": []}"""
+                }
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(jsonBody.toResponseBody("application/json".toMediaType()))
+                    .build()
+            })
+            .build()
+
+        val deezerClient = DeezerApiClient(mockClient)
+        val repo = MetadataEnricherRepository(
+            deezerClient = deezerClient,
+            lrclibClient = LrclibApiClient(mockClient)
+        )
+
+        // 1. Ricerca album con artista reale "Silent Bob" -> trova l'ID ufficiale dell'album "Sconosciuto"
+        val validAlbumId = deezerClient.searchAlbumId("Sconosciuto", "Silent Bob").getOrThrow()
+        assertEquals(778899L, validAlbumId)
+
+        // 2. Ricerca album con artista ignoto ("Artista sconosciuto") -> NON deve associare album casuali omonimi
+        val blindAlbumId = deezerClient.searchAlbumId("Sconosciuto", "Artista sconosciuto").getOrThrow()
+        org.junit.Assert.assertNull(blindAlbumId)
+
+        // 3. Arricchimento traccia (anche title-track "Sconosciuto") -> mantiene titolo e album "Sconosciuto" senza marcarla Unreleased
+        val mockUri = Mockito.mock(Uri::class.java)
+        val track = AudioTrack(
+            id = 120L,
+            title = "Sconosciuto",
+            artist = "Silent Bob",
+            album = "Sconosciuto",
+            duration = 192_000L,
+            uri = mockUri,
+            displayName = "01.mp3"
+        )
+        val enriched = repo.enrichTrack(track, EnricherOptions(embedCover = false, includeLyrics = false)).getOrThrow()
+        assertFalse(enriched.isUnreleased)
+        assertEquals("Sconosciuto", enriched.title)
+        assertEquals("Silent Bob", enriched.artist)
+        assertEquals("Sconosciuto", enriched.album)
+        assertEquals("Silent Bob", enriched.albumArtist)
+        assertEquals(1, enriched.trackNumber)
+
+        // 4. Raggruppamento post-salvataggio -> l'album resta "Sconosciuto" e non diventa "(Brani singoli)"
+        val savedTrack = track.copy(
+            title = enriched.title,
+            artist = enriched.artist,
+            album = enriched.album,
+            albumArtist = enriched.albumArtist,
+            trackNumber = enriched.trackNumber ?: 1
+        )
+        val grouped = groupTracksIntoAlbums(listOf(savedTrack))
+        assertEquals(1, grouped.size)
+        assertEquals("Sconosciuto", grouped.first().title)
+        assertEquals("Silent Bob", grouped.first().artist)
+        assertFalse(grouped.first().isMixedOrGeneric())
+    }
 }

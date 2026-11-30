@@ -210,4 +210,43 @@ class AlbumGroupingTest {
         )
         org.junit.Assert.assertFalse("Album con tracce unificate e collaborazioni/feat non deve essere rilevato come mixed", albumWithFeatures.isMixedOrGeneric())
     }
+
+    @Test
+    fun testRealAlbumLiterallyNamedSconosciutoIsPreservedAndNotMixed() {
+        val tracks = listOf(
+            createTrack(
+                id = 10,
+                title = "Sconosciuto",
+                albumId = 500,
+                album = "Sconosciuto",
+                artist = "Silent Bob",
+                albumArtist = "Silent Bob",
+                trackNumber = 1
+            ),
+            createTrack(
+                id = 11,
+                title = "Piove Ancora",
+                albumId = 500,
+                album = "Sconosciuto",
+                artist = "Silent Bob feat. Massimo Pericolo",
+                albumArtist = "Silent Bob",
+                trackNumber = 2
+            )
+        )
+
+        val albums = groupTracksIntoAlbums(tracks)
+        assertEquals(1, albums.size)
+        val album = albums.first()
+        assertEquals("Sconosciuto", album.title)
+        assertEquals("Silent Bob", album.artist)
+        assertEquals(2, album.trackCount)
+        org.junit.Assert.assertFalse(
+            "Un album reale intitolato 'Sconosciuto' con artista valido non deve risultare mixed/generic",
+            album.isMixedOrGeneric()
+        )
+        org.junit.Assert.assertTrue(
+            "Con artista sconosciuto e senza albumArtist, 'Sconosciuto' resta generico",
+            isGenericAlbum("Sconosciuto", artist = "Artista sconosciuto", albumArtist = "")
+        )
+    }
 }

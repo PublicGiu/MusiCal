@@ -108,7 +108,8 @@ class QueueCoordinator(
             val track = allTracks.find { it.id == trackId } ?: AudioTrack(
                 id = trackId ?: i.toLong(),
                 title = item.mediaMetadata.title?.toString() ?: "Sconosciuto",
-                artist = item.mediaMetadata.artist?.toString() ?: "Sconosciuto",
+                artist = item.mediaMetadata.artist?.toString() ?: "Artista sconosciuto",
+                album = item.mediaMetadata.albumTitle?.toString()?.takeIf { it.isNotBlank() } ?: "Album sconosciuto",
                 duration = 0L,
                 uri = item.requestMetadata.mediaUri ?: Uri.EMPTY,
                 albumArtUri = item.mediaMetadata.artworkUri
@@ -909,7 +910,8 @@ class QueueCoordinator(
             val current = foundTrack ?: AudioTrack(
                 id = trackId ?: 0L,
                 title = item.mediaMetadata.title?.toString() ?: "Sconosciuto",
-                artist = item.mediaMetadata.artist?.toString() ?: "Sconosciuto",
+                artist = item.mediaMetadata.artist?.toString() ?: "Artista sconosciuto",
+                album = item.mediaMetadata.albumTitle?.toString()?.takeIf { it.isNotBlank() } ?: "Album sconosciuto",
                 duration = 0L,
                 uri = item.requestMetadata.mediaUri ?: Uri.EMPTY,
                 albumArtUri = item.mediaMetadata.artworkUri
@@ -960,7 +962,8 @@ class QueueCoordinator(
                     val resolved = allTracks.find { it.id == tId } ?: AudioTrack(
                         id = tId ?: i.toLong(),
                         title = mItem.mediaMetadata.title?.toString() ?: "Sconosciuto",
-                        artist = mItem.mediaMetadata.artist?.toString() ?: "Sconosciuto",
+                        artist = mItem.mediaMetadata.artist?.toString() ?: "Artista sconosciuto",
+                        album = mItem.mediaMetadata.albumTitle?.toString()?.takeIf { it.isNotBlank() } ?: "Album sconosciuto",
                         duration = 0L,
                         uri = mItem.requestMetadata.mediaUri ?: Uri.EMPTY,
                         albumArtUri = mItem.mediaMetadata.artworkUri

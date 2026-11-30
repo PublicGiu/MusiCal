@@ -487,12 +487,14 @@ class MetadataEnricherCoordinator(
             }
 
             // 2. Mappa unificata (per raggruppare i brani sotto l'album ufficiale unico senza corrompere tracce già valide)
-            val hasKnownLocalAlbum = !isGenericAlbum(album.title) &&
+            val rawLocalAlbumLower = album.title.trim().lowercase(Locale.ROOT)
+            val isAmbiguousUnknownLocalTitle = rawLocalAlbumLower in setOf("sconosciuto", "unknown")
+            val hasPotentiallyValidLocalAlbum = !isGenericAlbum(album.title, album.artist) &&
                 !album.title.contains("(Brani singoli)") &&
                 !isUnreleasedAlbumTitle(album.title)
             val nonGenericCandidates = individualMap.values.filter {
                 !it.isUnreleased &&
-                    !isGenericAlbum(it.album) &&
+                    (it.hasAuthoritativeDeezerAlbum() || !isGenericAlbum(it.album, it.artist, it.albumArtist)) &&
                     !it.album.contains("(Brani singoli)") &&
                     !isUnreleasedAlbumTitle(it.album)
             }
@@ -514,19 +516,41 @@ class MetadataEnricherCoordinator(
                 ?: individualMap[firstTrack.id]
                 ?: individualMap.values.first()
 
-            // Cerca prima l'album usando il titolo/artista già noti dell'album locale (se non generico);
-            // altrimenti usa il candidato di consenso emerso dalle tracce.
-            val primarySearchId = if (hasKnownLocalAlbum) {
+            // Cerca prima l'album usando il titolo/artista già noti dell'album locale (se potenzialmente valido);
+            // se il titolo locale è letteralmente "Sconosciuto"/"Unknown", verifica se Deezer conferma quell'album
+            // oppure se i brani appartengono invece a un altro disco ufficiale.
+            val primarySearchId = if (hasPotentiallyValidLocalAlbum) {
                 enricherRepository.searchAlbumId(album.title, album.artist).getOrNull()
             } else null
+
+            val tracksConfirmAmbiguousLocalTitle = bestGroupCandidates.any {
+                it.hasAuthoritativeDeezerAlbum() && QuerySanitizer.titlesMatch(it.album, album.title)
+            }
+            val hasOtherDeezerAlbumCandidate = bestGroupCandidates.any {
+                it.hasAuthoritativeDeezerAlbum() && !QuerySanitizer.titlesMatch(it.album, album.title)
+            }
+            val hasKnownLocalAlbum = hasPotentiallyValidLocalAlbum && (
+                !isAmbiguousUnknownLocalTitle ||
+                    primarySearchId != null ||
+                    tracksConfirmAmbiguousLocalTitle ||
+                    !hasOtherDeezerAlbumCandidate
+                )
 
             val deezerAlbumId = primarySearchId ?: run {
                 val fallbackSearchTitle = unifiedAlbumRef.album.ifBlank { album.title }
                 val fallbackSearchArtist = unifiedAlbumRef.albumArtist.ifBlank { album.artist }
+                val isFallbackSearchable = (unifiedAlbumRef.hasAuthoritativeDeezerAlbum() ||
+                    !isGenericAlbum(fallbackSearchTitle, fallbackSearchArtist)) &&
+                    !fallbackSearchTitle.contains("(Brani singoli)") &&
+                    !isUnreleasedAlbumTitle(fallbackSearchTitle)
                 // Se l'album locale aveva già un titolo valido, accetta il fallback solo se coincide o c'è consenso maggioritario
-                val hasStrongConsensus = bestGroupCandidates.size >= 2 &&
-                    bestGroupCandidates.size >= (album.tracks.size + 1) / 2
-                if (!hasKnownLocalAlbum || hasStrongConsensus || QuerySanitizer.titlesMatch(album.title, fallbackSearchTitle)) {
+                val hasStrongConsensus = bestGroupCandidates.isNotEmpty() && (
+                    (album.tracks.size == 1 && unifiedAlbumRef.hasAuthoritativeDeezerAlbum()) ||
+                        (bestGroupCandidates.size >= 2 && bestGroupCandidates.size >= (album.tracks.size + 1) / 2)
+                    )
+                if (isFallbackSearchable &&
+                    (!hasKnownLocalAlbum || hasStrongConsensus || QuerySanitizer.titlesMatch(album.title, fallbackSearchTitle))
+                ) {
                     enricherRepository.searchAlbumId(fallbackSearchTitle, fallbackSearchArtist).getOrNull()
                 } else {
                     null
@@ -617,12 +641,15 @@ class MetadataEnricherCoordinator(
                 } else {
                     officialTrackInfo?.title?.takeIf { it.isNotBlank() }
                         ?: ind.title.takeIf {
-                            it.isNotBlank() && !QuerySanitizer.isTitleUnknownOrDirty(
-                                it,
-                                track.displayName,
-                                track.artist,
-                                track.albumArtist
-                            )
+                            it.isNotBlank() && (
+                                ind.source.startsWith("Deezer", ignoreCase = true) ||
+                                    !QuerySanitizer.isTitleUnknownOrDirty(
+                                        it,
+                                        track.displayName,
+                                        track.artist,
+                                        track.albumArtist
+                                    )
+                                )
                         }
                         ?: QuerySanitizer.getEffectiveSearchTerms(track).second.takeIf { it.isNotBlank() }
                         ?: QuerySanitizer.cleanFileName(track.displayName).title.ifBlank { track.title.trim() }
@@ -957,7 +984,7 @@ class MetadataEnricherCoordinator(
             val candidateTracks = withContext(Dispatchers.Default) {
                 allTracks.filter { track ->
                     !isTrackUnreleased(track, currentSnapshot) && (
-                        isGenericAlbum(track.album) ||
+                        isGenericAlbum(track.album, track.artist, track.albumArtist) ||
                             track.album.contains("(Brani singoli)") ||
                             track.album.trim().lowercase(Locale.ROOT) in SCAN_CANDIDATE_PLATFORM_ALBUMS
                         )
@@ -1013,7 +1040,9 @@ class MetadataEnricherCoordinator(
                             newlyUnreleased.add(track)
                             affectedArtists.add(mainArtist.lowercase(Locale.ROOT))
                         }
-                    } else if (!isGenericAlbum(enriched.album) && !enriched.album.contains("(Brani singoli)")) {
+                    } else if ((enriched.hasAuthoritativeDeezerAlbum() || !isGenericAlbum(enriched.album, enriched.artist, enriched.albumArtist)) &&
+                        !enriched.album.contains("(Brani singoli)")
+                    ) {
                         officialMatches[track] = enriched
                     }
                 }
@@ -1101,6 +1130,14 @@ class MetadataEnricherCoordinator(
     }
 
     companion object {
+        internal fun EnrichedMetadata.hasAuthoritativeDeezerAlbum(): Boolean {
+            return source.startsWith("Deezer", ignoreCase = true) &&
+                album.isNotBlank() &&
+                !isUnreleased &&
+                !isUnreleasedAlbumTitle(album) &&
+                !album.contains("(Brani singoli)")
+        }
+
         private val SCAN_CANDIDATE_PLATFORM_ALBUMS = setOf(
             "youtube",
             "youtube music",

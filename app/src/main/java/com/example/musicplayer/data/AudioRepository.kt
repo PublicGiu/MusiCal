@@ -366,7 +366,7 @@ private fun hasAuthenticMusicMetadata(artist: String, album: String): Boolean {
     val validArtist = cleanArtist.isNotBlank() &&
             cleanArtist.lowercase(java.util.Locale.ROOT) !in setOf("artista sconosciuto", "unknown artist", "unknown", "<unknown>")
     val validAlbum = cleanAlbum.isNotBlank() &&
-            !isGenericAlbum(cleanAlbum)
+            !isGenericAlbum(cleanAlbum, artist = cleanArtist)
 
     return validArtist && validAlbum
 }
@@ -563,10 +563,8 @@ fun loadAudioFiles(
     return audioList
 }
 
-private val GENERIC_ALBUM_NAMES = setOf(
-    "sconosciuto",
+private val ALWAYS_GENERIC_ALBUM_NAMES = setOf(
     "album sconosciuto",
-    "unknown",
     "unknown album",
     "<unknown>",
     "download",
@@ -577,6 +575,11 @@ private val GENERIC_ALBUM_NAMES = setOf(
     "tracks",
     "canzoni",
     "soundtrack"
+)
+
+private val AMBIGUOUS_UNKNOWN_ALBUM_NAMES = setOf(
+    "sconosciuto",
+    "unknown"
 )
 
 private val VARIOUS_ARTISTS_NAMES = setOf(
@@ -663,10 +666,28 @@ fun isPartnerInCollab(soloArtist: String?, collabArtist: String?): Boolean {
 
 /**
  * Verifica se una stringa di album è generica o assente.
+ * Un titolo letteralmente uguale a "Sconosciuto" o "Unknown" è considerato generico solo
+ * quando non è accompagnato da un artista valido (es. file privo di tag); se invece l'artista
+ * è noto, viene preservato come titolo autentico dell'album.
  */
-fun isGenericAlbum(name: String?): Boolean {
+fun isGenericAlbum(
+    name: String?,
+    artist: String? = null,
+    albumArtist: String? = null
+): Boolean {
     if (name.isNullOrBlank()) return true
-    return name.trim().lowercase(java.util.Locale.ROOT) in GENERIC_ALBUM_NAMES
+    val normalized = name.trim().lowercase(java.util.Locale.ROOT)
+    if (normalized in ALWAYS_GENERIC_ALBUM_NAMES) return true
+    if (normalized in AMBIGUOUS_UNKNOWN_ALBUM_NAMES) {
+        val hasValidAlbumArtist = !albumArtist.isNullOrBlank() &&
+            !isVariousArtists(albumArtist) &&
+            !QuerySanitizer.isArtistUnknownOrDirty(albumArtist)
+        val hasValidArtist = !artist.isNullOrBlank() &&
+            !isVariousArtists(artist) &&
+            !QuerySanitizer.isArtistUnknownOrDirty(artist)
+        return !hasValidAlbumArtist && !hasValidArtist
+    }
+    return false
 }
 
 /**
@@ -825,12 +846,13 @@ fun isTrackUnreleased(
     val rawAlbum = track.album.trim()
     if (isUnreleasedAlbumTitle(rawAlbum)) return true
 
-    val hasOfficialAlbum = !isGenericAlbum(rawAlbum) && !rawAlbum.contains("(Brani singoli)")
-    if (hasOfficialAlbum) return false
-
     if (!unreleasedSnapshot.isEmpty() && unreleasedSnapshot.matches(track)) {
         return true
     }
+
+    val hasOfficialAlbum = !isGenericAlbum(rawAlbum, track.artist, track.albumArtist) &&
+        !rawAlbum.contains("(Brani singoli)")
+    if (hasOfficialAlbum) return false
 
     if (QuerySanitizer.hasExplicitUnreleasedMarker(track.title) ||
         QuerySanitizer.hasExplicitUnreleasedMarker(track.displayName)
@@ -850,12 +872,13 @@ fun Album.isMixedOrGeneric(): Boolean {
     // Un album "Unreleased" di un singolo artista è una raccolta intenzionale e non un album misto anomalo
     if (isUnreleasedAlbumTitle(title)) return false
 
-    // 1. Album con nome generico ("Sconosciuto", "Downloads", ecc.) o collezione di brani singoli
-    if (isGenericAlbum(title) || title.contains("(Brani singoli)")) return true
+    // 1. Album con nome generico ("Album sconosciuto", "Downloads", ecc.) o collezione di brani singoli
+    if (isGenericAlbum(title, artist = artist) || title.contains("(Brani singoli)")) return true
 
     // 2. Tracce che presentano tag album differenti e non generici
-    val distinctAlbums = tracks.map { it.album.trim().lowercase(java.util.Locale.ROOT) }
-        .filter { it.isNotBlank() && !isGenericAlbum(it) }
+    val distinctAlbums = tracks
+        .filter { it.album.isNotBlank() && !isGenericAlbum(it.album, it.artist, it.albumArtist) }
+        .map { it.album.trim().lowercase(java.util.Locale.ROOT) }
         .distinct()
     if (distinctAlbums.size > 1) return true
 
@@ -879,13 +902,17 @@ fun groupTracksIntoAlbums(
         if (artist.isNullOrBlank()) return ""
         return mainArtistCache.getOrPut(artist) { extractMainArtist(artist) }
     }
+    fun isUsableArtistName(artist: String): Boolean {
+        if (artist.isBlank() || QuerySanitizer.isArtistUnknownOrDirty(artist)) return false
+        return artist.lowercase(java.util.Locale.ROOT) !in ALWAYS_GENERIC_ALBUM_NAMES
+    }
 
     fun resolveUnreleasedMainArtist(track: AudioTrack): String {
         val fromAlbumArtist = track.albumArtist.trim()
             .takeIf { it.isNotBlank() && !isVariousArtists(it) && !QuerySanitizer.isArtistUnknownOrDirty(it) }
             ?.let { getMainArtist(it) }
             .orEmpty()
-        if (fromAlbumArtist.isNotBlank() && fromAlbumArtist.lowercase(java.util.Locale.ROOT) !in GENERIC_ALBUM_NAMES) {
+        if (isUsableArtistName(fromAlbumArtist)) {
             return fromAlbumArtist
         }
 
@@ -893,7 +920,7 @@ fun groupTracksIntoAlbums(
             .takeIf { it.isNotBlank() && !isVariousArtists(it) && !QuerySanitizer.isArtistUnknownOrDirty(it) }
             ?.let { getMainArtist(it) }
             .orEmpty()
-        if (fromTrackArtist.isNotBlank() && fromTrackArtist.lowercase(java.util.Locale.ROOT) !in GENERIC_ALBUM_NAMES) {
+        if (isUsableArtistName(fromTrackArtist)) {
             return fromTrackArtist
         }
 
@@ -901,7 +928,7 @@ fun groupTracksIntoAlbums(
             ?.takeIf { !isVariousArtists(it) && !QuerySanitizer.isArtistUnknownOrDirty(it) }
             ?.let { getMainArtist(it) }
             .orEmpty()
-        if (fromTitleFallback.isNotBlank() && fromTitleFallback.lowercase(java.util.Locale.ROOT) !in GENERIC_ALBUM_NAMES) {
+        if (isUsableArtistName(fromTitleFallback)) {
             return fromTitleFallback
         }
 
@@ -909,7 +936,7 @@ fun groupTracksIntoAlbums(
             ?.takeIf { !isVariousArtists(it) && !QuerySanitizer.isArtistUnknownOrDirty(it) }
             ?.let { getMainArtist(it) }
             .orEmpty()
-        if (fromDisplayNameFallback.isNotBlank() && fromDisplayNameFallback.lowercase(java.util.Locale.ROOT) !in GENERIC_ALBUM_NAMES) {
+        if (isUsableArtistName(fromDisplayNameFallback)) {
             return fromDisplayNameFallback
         }
 
@@ -928,10 +955,10 @@ fun groupTracksIntoAlbums(
                 "unreleased:unknown"
             }
         } else {
-            val isGeneric = isGenericAlbum(rawAlbum)
+            val isGeneric = isGenericAlbum(rawAlbum, track.artist, track.albumArtist)
             if (isGeneric) {
                 val mainArtist = getMainArtist(track.artist)
-                if (mainArtist.isNotBlank() && mainArtist.lowercase(java.util.Locale.ROOT) !in GENERIC_ALBUM_NAMES) {
+                if (isUsableArtistName(mainArtist)) {
                     "generic_artist:${mainArtist.lowercase(java.util.Locale.ROOT)}"
                 } else {
                     "generic_single:${track.id}"
@@ -950,13 +977,13 @@ fun groupTracksIntoAlbums(
     }.map { (groupKey, albumTracks) ->
         val first = albumTracks.first()
         val isUnreleasedGroup = groupKey.startsWith("unreleased:")
-        val isGeneric = !isUnreleasedGroup && isGenericAlbum(first.album)
+        val isGeneric = !isUnreleasedGroup && isGenericAlbum(first.album, first.artist, first.albumArtist)
 
         val albumTitle = when {
             isUnreleasedGroup -> UNRELEASED_ALBUM_TITLE
             isGeneric -> {
                 val mainArtist = getMainArtist(first.artist)
-                if (mainArtist.isNotBlank() && mainArtist.lowercase(java.util.Locale.ROOT) !in GENERIC_ALBUM_NAMES) {
+                if (isUsableArtistName(mainArtist)) {
                     "$mainArtist (Brani singoli)"
                 } else {
                     first.title

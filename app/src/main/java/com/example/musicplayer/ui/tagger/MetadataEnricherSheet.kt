@@ -461,8 +461,10 @@ private fun ReviewTrackContent(
         val (sanitizedArtist, sanitizedTitle) = QuerySanitizer.getEffectiveSearchTerms(track)
         val fallbackSplit = QuerySanitizer.extractFallbackArtistAndTitle(track.title)
         val preferredTitle = when {
-            enriched.title.isNotBlank() &&
-                !QuerySanitizer.isTitleUnknownOrDirty(enriched.title, track.displayName, enriched.artist, track.albumArtist) ->
+            enriched.title.isNotBlank() && (
+                enriched.source.startsWith("Deezer", ignoreCase = true) ||
+                    !QuerySanitizer.isTitleUnknownOrDirty(enriched.title, track.displayName, enriched.artist, track.albumArtist)
+                ) ->
                 QuerySanitizer.stripFeaturingAndEdition(enriched.title).ifBlank { enriched.title }
             sanitizedTitle.isNotBlank() &&
                 !QuerySanitizer.isTitleUnknownOrDirty(sanitizedTitle, track.displayName, sanitizedArtist, track.albumArtist) ->

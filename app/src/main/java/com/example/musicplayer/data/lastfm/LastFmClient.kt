@@ -1,6 +1,7 @@
 package com.example.musicplayer.data.lastfm
 
 import com.example.musicplayer.data.AudioTrack
+import com.example.musicplayer.data.isGenericAlbum
 import com.example.musicplayer.data.network.SharedHttpClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -94,7 +95,7 @@ class LastFmClient(
                     "sk" to sessionKey
                 )
 
-                if (track.album.isNotBlank() && track.album != "Sconosciuto") {
+                if (track.album.isNotBlank() && !isGenericAlbum(track.album, track.artist, track.albumArtist)) {
                     params["album"] = track.album.trim()
                 }
 
@@ -156,7 +157,7 @@ class LastFmClient(
                 "sk" to sessionKey
             )
 
-            if (!album.isNullOrBlank() && album != "Sconosciuto") {
+            if (!album.isNullOrBlank() && !isGenericAlbum(album, artist)) {
                 params["album"] = album.trim()
             }
 

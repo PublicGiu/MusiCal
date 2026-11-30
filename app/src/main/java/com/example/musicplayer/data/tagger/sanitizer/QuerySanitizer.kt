@@ -521,14 +521,24 @@ object QuerySanitizer {
                 !isArtistUnknownOrDirty(track.albumArtist) -> cleanArtistString(track.albumArtist)
                 else -> ""
             }
+            val rawFileCandidate = stripFeaturingAndEdition(fileNameClean.title).ifBlank { fileNameClean.title }
+            val isFileCandidateUsable = track.displayName.isNotBlank() &&
+                rawFileCandidate.isNotBlank() &&
+                !AUDIO_EXTENSIONS_REGEX.containsMatchIn(rawFileCandidate) &&
+                !Regex("""^(?:(?:track|traccia|pista|brano|audio)\s*[-_#]?\s*)?\d+$""", RegexOption.IGNORE_CASE)
+                    .matches(rawFileCandidate.trim())
+            val isLiteralUnknownWordWithKnownArtist = !isArtistDirty &&
+                track.title.trim().lowercase(Locale.ROOT) in setOf("sconosciuto", "unknown", "untitled")
+
             val effectiveTitle = when {
                 !isTitleDirty -> stripFeaturingAndEdition(track.title).ifBlank { cleanRawString(track.title) }
                 titleSplit != null && parsedFromTitleSong.isNotBlank() ->
                     stripFeaturingAndEdition(parsedFromTitleSong).ifBlank { parsedFromTitleSong }
                 !UNKNOWN_TITLE_REGEX.matches(track.title.trim()) && track.title.isNotBlank() ->
                     stripFeaturingAndEdition(track.title).ifBlank { cleanRawString(track.title) }
-                fileNameClean.title.isNotBlank() ->
-                    stripFeaturingAndEdition(fileNameClean.title).ifBlank { fileNameClean.title }
+                isFileCandidateUsable -> rawFileCandidate
+                isLiteralUnknownWordWithKnownArtist -> track.title.trim()
+                fileNameClean.title.isNotBlank() -> rawFileCandidate
                 else -> cleanRawString(track.displayName)
             }
             return Pair(effectiveArtist, effectiveTitle)

@@ -72,6 +72,25 @@ class QuerySanitizerTest {
     }
 
     @Test
+    fun testGetEffectiveSearchTermsPreservesLiteralSconosciutoWithKnownArtistAndNumericFile() {
+        val mockUri = Mockito.mock(Uri::class.java)
+        val track = AudioTrack(
+            id = 19L,
+            title = "Sconosciuto",
+            artist = "Silent Bob",
+            album = "Sconosciuto",
+            albumArtist = "Silent Bob",
+            duration = 192000L,
+            uri = mockUri,
+            displayName = "01.mp3"
+        )
+
+        val (artist, title) = QuerySanitizer.getEffectiveSearchTerms(track)
+        assertEquals("Silent Bob", artist)
+        assertEquals("Sconosciuto", title)
+    }
+
+    @Test
     fun testGetEffectiveSearchTermsWithValidTags() {
         val mockUri = Mockito.mock(Uri::class.java)
         val track = AudioTrack(

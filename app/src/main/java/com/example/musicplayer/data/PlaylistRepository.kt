@@ -61,6 +61,7 @@ class PlaylistRepository(private val context: Context) {
             listOf(favorites) + otherPlaylists
         } catch (e: Exception) {
             Log.e("PlaylistRepository", "Errore durante la lettura delle playlist", e)
+            preserveCorruptFileCopy(playlistFile, "PlaylistRepository")
             emptyList()
         }
     }
@@ -82,24 +83,7 @@ class PlaylistRepository(private val context: Context) {
         }
 
         val bytes = jsonArray.toString().toByteArray(Charsets.UTF_8)
-        val fos = atomicFile.startWrite()
-        try {
-            fos.write(bytes)
-            atomicFile.finishWrite(fos)
-        } catch (e: Exception) {
-            Log.e("PlaylistRepository", "Errore durante la scrittura delle playlist", e)
-            atomicFile.failWrite(fos)
-        }
-        val newFile = File(playlistFile.parentFile, "${playlistFile.name}.new")
-        if (newFile.exists()) {
-            java.nio.file.Files.move(newFile.toPath(), playlistFile.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
-        }
-        val backupFile = File(playlistFile.parentFile, "${playlistFile.name}.bak")
-        if (backupFile.exists() && playlistFile.exists()) {
-            try {
-                java.nio.file.Files.deleteIfExists(backupFile.toPath())
-            } catch (_: Exception) {}
-        }
+        atomicFile.writeBytesSafely(playlistFile, bytes, "PlaylistRepository")
     }
 
     @Synchronized
@@ -299,14 +283,38 @@ class PlaylistRepository(private val context: Context) {
     @Synchronized
     fun removeTrackFromPlaylist(playlistId: String, trackId: Long) {
         val current = loadPlaylists()
+        var changed = false
         val updated = current.map {
-            if (it.id == playlistId) {
+            if (it.id == playlistId && it.trackIds.contains(trackId)) {
+                changed = true
                 it.copy(trackIds = it.trackIds - trackId)
             } else {
                 it
             }
         }
-        savePlaylists(updated)
+        if (changed) {
+            savePlaylists(updated)
+        }
+    }
+
+    @Synchronized
+    fun removeDeletedTracks(deletedIds: Set<Long>): List<Playlist> {
+        if (deletedIds.isEmpty()) return loadPlaylists()
+        val current = loadPlaylists()
+        var changed = false
+        val updated = current.map { playlist ->
+            val filtered = playlist.trackIds.filterNot { it in deletedIds }
+            if (filtered.size != playlist.trackIds.size) {
+                changed = true
+                playlist.copy(trackIds = filtered)
+            } else {
+                playlist
+            }
+        }
+        if (changed) {
+            savePlaylists(updated)
+        }
+        return updated
     }
 
     @Synchronized

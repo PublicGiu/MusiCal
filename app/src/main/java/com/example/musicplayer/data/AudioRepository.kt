@@ -427,8 +427,12 @@ fun loadAudioFiles(
             for (folder in customFolders) {
                 val cleanFolder = folder.trim().trimStart('/')
                 val normalized = if (cleanFolder.endsWith('/')) cleanFolder else "$cleanFolder/"
-                clauses.add("(${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ? OR ${MediaStore.Audio.Media.RELATIVE_PATH} = ?)")
-                args.add("$normalized%")
+                val escapedLikePrefix = normalized
+                    .replace("\\", "\\\\")
+                    .replace("%", "\\%")
+                    .replace("_", "\\_")
+                clauses.add("(${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ? ESCAPE '\\' OR ${MediaStore.Audio.Media.RELATIVE_PATH} = ?)")
+                args.add("$escapedLikePrefix%")
                 args.add(normalized)
             }
             val sel = "${MediaStore.Audio.Media.IS_MUSIC} != 0 AND (${clauses.joinToString(" OR ")})"

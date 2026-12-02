@@ -34,7 +34,7 @@ class StatsRepository(context: Context) {
             val map = mutableMapOf<Long, TrackStats>()
 
             for (i in 0 until jsonArray.length()) {
-                val obj = jsonArray.getJSONObject(i)
+                val obj = jsonArray.optJSONObject(i) ?: continue
                 val audioId = obj.optLong("audioId", -1L)
                 val playCount = obj.optInt("playCount", 0)
                 val lastPlayedTimestamp = obj.optLong("lastPlayedTimestamp", 0L)
@@ -50,6 +50,7 @@ class StatsRepository(context: Context) {
             map.toMap()
         } catch (e: Exception) {
             Log.e("StatsRepository", "Errore durante la lettura delle statistiche", e)
+            preserveCorruptFileCopy(statsFile, "StatsRepository")
             emptyMap()
         }
     }
@@ -67,24 +68,23 @@ class StatsRepository(context: Context) {
         }
 
         val bytes = jsonArray.toString().toByteArray(Charsets.UTF_8)
-        val fos = atomicFile.startWrite()
-        try {
-            fos.write(bytes)
-            atomicFile.finishWrite(fos)
-        } catch (e: Exception) {
-            Log.e("StatsRepository", "Errore durante la scrittura delle statistiche", e)
-            atomicFile.failWrite(fos)
+        atomicFile.writeBytesSafely(statsFile, bytes, "StatsRepository")
+    }
+
+    @Synchronized
+    fun removeDeletedTracks(deletedIds: Set<Long>): Map<Long, TrackStats> {
+        if (deletedIds.isEmpty()) return loadStats()
+        val current = loadStats().toMutableMap()
+        var changed = false
+        for (id in deletedIds) {
+            if (current.remove(id) != null) {
+                changed = true
+            }
         }
-        val newFile = File(statsFile.parentFile, "${statsFile.name}.new")
-        if (newFile.exists()) {
-            java.nio.file.Files.move(newFile.toPath(), statsFile.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        if (changed) {
+            saveStats(current)
         }
-        val backupFile = File(statsFile.parentFile, "${statsFile.name}.bak")
-        if (backupFile.exists() && statsFile.exists()) {
-            try {
-                java.nio.file.Files.deleteIfExists(backupFile.toPath())
-            } catch (_: Exception) {}
-        }
+        return current.toMap()
     }
 
     @Synchronized

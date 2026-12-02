@@ -209,6 +209,10 @@ class LibraryCoordinator(
         }
     }
 
+    private var loadTracksJob: kotlinx.coroutines.Job? = null
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val serialIo = Dispatchers.IO.limitedParallelism(1)
+
     suspend fun reloadLibraryInternal(
         force: Boolean = false,
         onAfterLoad: (List<AudioTrack>) -> Unit
@@ -227,6 +231,10 @@ class LibraryCoordinator(
         }
 
         withContext(Dispatchers.Main) {
+            // Scarta risultati di scansioni lente ormai obsolete se sorgente o cartelle sono cambiate
+            if (currentMode != _audioSourceMode.value || currentCustomFolders != _customFolders.value) {
+                return@withContext
+            }
             val currentTracks = _tracks.value
             val currentAlbums = _albums.value
             val isUnchanged = !force &&
@@ -249,27 +257,28 @@ class LibraryCoordinator(
     }
 
     fun loadTracks(force: Boolean = false, onAfterLoad: (List<AudioTrack>) -> Unit) {
-        scope.launch {
+        loadTracksJob?.cancel()
+        loadTracksJob = scope.launch {
             reloadLibraryInternal(force, onAfterLoad)
         }
     }
 
     // --- Statistiche ---
     fun loadStats() {
-        scope.launch(Dispatchers.IO) {
+        scope.launch(serialIo) {
             _stats.value = statsRepository.loadStats()
         }
     }
 
     fun recordTrackPlayed(trackId: Long) {
-        scope.launch(Dispatchers.IO) {
+        scope.launch(serialIo) {
             statsRepository.recordTrackPlayed(trackId)
             _stats.value = statsRepository.loadStats()
         }
     }
 
     fun clearListeningStats() {
-        scope.launch(Dispatchers.IO) {
+        scope.launch(serialIo) {
             statsRepository.clearStats()
             withContext(Dispatchers.Main) {
                 _stats.value = emptyMap()
@@ -474,18 +483,29 @@ class LibraryCoordinator(
             val deletedIds = tracks.map { it.id }.toSet()
             val remainingTracks = _tracks.value.filter { it.id !in deletedIds }
             _tracks.value = remainingTracks
-            UnreleasedTrackStore.removeDeletedTracks(application, tracks)
-            val updatedAlbums = buildAlbumsFromTracks(remainingTracks)
-            _albums.value = updatedAlbums
-
             onDeletedIds?.invoke(deletedIds)
-
-            scope.launch(Dispatchers.IO) {
-                TaggedCoverStore.removeTracksCovers(application, deletedIds)
-                libraryCacheRepository.saveCache(_audioSourceMode.value, _customFolders.value, remainingTracks, updatedAlbums)
-            }
-
             onDeletedCount?.invoke(tracks.size)
+
+            scope.launch(serialIo) {
+                UnreleasedTrackStore.removeDeletedTracks(application, tracks)
+                TaggedCoverStore.removeTracksCovers(application, deletedIds)
+                // Rimuove eventuali file .lrc orfani
+                val lyricsDir = java.io.File(application.filesDir, "lyrics")
+                for (id in deletedIds) {
+                    try {
+                        java.io.File(lyricsDir, "$id.lrc").delete()
+                    } catch (_: Exception) {}
+                }
+                val updatedPlaylists = playlistRepository.removeDeletedTracks(deletedIds)
+                val updatedStats = statsRepository.removeDeletedTracks(deletedIds)
+                val updatedAlbums = buildAlbumsFromTracks(remainingTracks)
+                libraryCacheRepository.saveCache(_audioSourceMode.value, _customFolders.value, remainingTracks, updatedAlbums)
+                withContext(Dispatchers.Main) {
+                    _albums.value = updatedAlbums
+                    _playlists.value = updatedPlaylists
+                    _stats.value = updatedStats
+                }
+            }
         }
     }
 

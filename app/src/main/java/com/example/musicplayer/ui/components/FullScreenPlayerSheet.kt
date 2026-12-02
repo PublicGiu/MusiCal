@@ -227,16 +227,22 @@ fun FullScreenPlayerSheet(
         (currentLyrics.lines.isNotEmpty() || currentLyrics.isInstrumental)) ||
         currentTrack?.isInstrumental() == true
 
+    val latestLyrics by rememberUpdatedState(currentLyrics)
+    val latestIsFetchingLyrics by rememberUpdatedState(isFetchingLyrics)
+    val latestLyricsNotFoundTrackId by rememberUpdatedState(lyricsFetchNotFoundTrackId)
+    val latestOnFetchLyricsClick by rememberUpdatedState(onFetchLyricsClick)
+
     LaunchedEffect(isLyricsViewActive, currentTrack?.id) {
         val activeTrack = currentTrack
-        if (isLyricsViewActive && activeTrack != null && onFetchLyricsClick != null) {
+        if (isLyricsViewActive && activeTrack != null && latestOnFetchLyricsClick != null) {
             kotlinx.coroutines.delay(140L)
-            val stillMissing = (currentLyrics == null ||
-                (currentLyrics.trackId != activeTrack.id) ||
-                (currentLyrics.lines.isEmpty() && !currentLyrics.isInstrumental)) &&
+            val freshLyrics = latestLyrics
+            val stillMissing = (freshLyrics == null ||
+                (freshLyrics.trackId != activeTrack.id) ||
+                (freshLyrics.lines.isEmpty() && !freshLyrics.isInstrumental)) &&
                 !activeTrack.isInstrumental()
-            if (stillMissing && !isFetchingLyrics && lyricsFetchNotFoundTrackId != activeTrack.id) {
-                onFetchLyricsClick(activeTrack)
+            if (stillMissing && !latestIsFetchingLyrics && latestLyricsNotFoundTrackId != activeTrack.id) {
+                latestOnFetchLyricsClick?.invoke(activeTrack)
             }
         }
     }

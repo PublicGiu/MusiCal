@@ -56,6 +56,15 @@ fun Album.findDuplicateTrackGroups(ignoredDuplicateKeys: Set<String> = emptySet(
 
     val visited = mutableSetOf<Long>()
     val groups = mutableListOf<DuplicateTrackGroup>()
+    val simplifiedTitles = Array(tracks.size) { QuerySanitizer.simplifyForComparison(tracks[it].title) }
+    val pathKeys = Array(tracks.size) { idx ->
+        val t = tracks[idx]
+        if (t.relativePath.isNotBlank() || t.displayName.isNotBlank()) {
+            "${t.relativePath}/${t.displayName}"
+        } else {
+            ""
+        }
+    }
 
     for (i in tracks.indices) {
         val trackA = tracks[i]
@@ -64,22 +73,25 @@ fun Album.findDuplicateTrackGroups(ignoredDuplicateKeys: Set<String> = emptySet(
         val matching = mutableListOf<AudioTrack>()
         matching.add(trackA)
 
-        val cleanTitleA = QuerySanitizer.simplifyForComparison(trackA.title)
+        val cleanTitleA = simplifiedTitles[i]
+        val pathA = pathKeys[i]
 
         for (j in i + 1 until tracks.size) {
             val trackB = tracks[j]
             if (trackB.id in visited) continue
 
             val idKey = if (trackA.id < trackB.id) "${trackA.id}:${trackB.id}" else "${trackB.id}:${trackA.id}"
-            val pathA = "${trackA.relativePath}/${trackA.displayName}"
-            val pathB = "${trackB.relativePath}/${trackB.displayName}"
-            val pathKey = if (pathA < pathB) "$pathA|$pathB" else "$pathB|$pathA"
+            val pathB = pathKeys[j]
+            val hasValidPaths = pathA.isNotBlank() && pathB.isNotBlank()
+            val pathKey = if (hasValidPaths) {
+                if (pathA < pathB) "$pathA|$pathB" else "$pathB|$pathA"
+            } else ""
 
-            if (idKey in ignoredDuplicateKeys || (pathA.isNotBlank() && pathKey in ignoredDuplicateKeys)) {
+            if (idKey in ignoredDuplicateKeys || (hasValidPaths && pathKey in ignoredDuplicateKeys)) {
                 continue
             }
 
-            val cleanTitleB = QuerySanitizer.simplifyForComparison(trackB.title)
+            val cleanTitleB = simplifiedTitles[j]
 
             val isTitleMatch = QuerySanitizer.titlesMatch(trackA.title, trackB.title) ||
                     (cleanTitleA.isNotBlank() && cleanTitleA == cleanTitleB)
@@ -111,9 +123,11 @@ fun DuplicateTrackGroup.toPairKeys(): Set<String> {
             val tA = tracks[i]
             val tB = tracks[j]
             keys.add(if (tA.id < tB.id) "${tA.id}:${tB.id}" else "${tB.id}:${tA.id}")
-            val pA = "${tA.relativePath}/${tA.displayName}"
-            val pB = "${tB.relativePath}/${tB.displayName}"
-            if (pA.isNotBlank() && pB.isNotBlank()) {
+            val hasPathA = tA.relativePath.isNotBlank() || tA.displayName.isNotBlank()
+            val hasPathB = tB.relativePath.isNotBlank() || tB.displayName.isNotBlank()
+            if (hasPathA && hasPathB) {
+                val pA = "${tA.relativePath}/${tA.displayName}"
+                val pB = "${tB.relativePath}/${tB.displayName}"
                 keys.add(if (pA < pB) "$pA|$pB" else "$pB|$pA")
             }
         }

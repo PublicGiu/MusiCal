@@ -299,7 +299,7 @@ class FavoritesUiFeedbackStressChallengeTest {
             playlistsViewContent.contains("val favorites = playlists.filter { it.isFavorites }") &&
                     playlistsViewContent.contains("favorites + others"))
         assertTrue("AddToPlaylistDialog must render cover_favorites",
-            playlistsViewContent.contains("painterResource(R.drawable.cover_favorites)"))
+            playlistsViewContent.contains("R.drawable.cover_favorites"))
         assertTrue("AddToPlaylistDialog must render heart icon for favorites",
             playlistsViewContent.contains("Icons.Default.Favorite"))
 

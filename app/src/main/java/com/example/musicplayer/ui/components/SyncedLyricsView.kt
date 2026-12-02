@@ -416,7 +416,11 @@ fun SyncedLyricsView(
             contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp, start = 16.dp, end = 16.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            itemsIndexed(lines, key = { index, item -> "${index}_${item.timeMs}" }) { index, line ->
+            itemsIndexed(
+                items = lines,
+                key = { index, item -> "${index}_${item.timeMs}" },
+                contentType = { _, _ -> "lyric_line" }
+            ) { index, line ->
                 val isActive = isSynced && index == activeIndex
 
                 val textColor by animateColorAsState(

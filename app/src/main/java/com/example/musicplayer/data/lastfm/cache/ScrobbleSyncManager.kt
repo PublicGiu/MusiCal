@@ -12,6 +12,7 @@ import com.example.musicplayer.data.lastfm.LastFmSessionManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -40,6 +41,9 @@ class ScrobbleSyncManager(
 
     var onSyncCompletedListener: ((syncedCount: Int) -> Unit)? = null
 
+    @Volatile
+    private var wasValidatedOnline = false
+
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             Log.d(tag, "Rete tornata disponibile, avvio sincronizzazione scrobble offline")
@@ -48,13 +52,21 @@ class ScrobbleSyncManager(
             }
         }
 
+        override fun onLost(network: Network) {
+            wasValidatedOnline = false
+        }
+
         override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
             val hasInternet = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             val isValidated = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-            if (hasInternet && isValidated) {
+            val isOnlineNow = hasInternet && isValidated
+            if (isOnlineNow && !wasValidatedOnline) {
+                wasValidatedOnline = true
                 scope.launch {
                     syncPendingScrobbles()
                 }
+            } else if (!isOnlineNow) {
+                wasValidatedOnline = false
             }
         }
     }
@@ -89,6 +101,7 @@ class ScrobbleSyncManager(
                 Log.e(tag, "Errore durante unregisterNetworkCallback", e)
             }
         }
+        scope.cancel()
     }
 
     /**
@@ -184,7 +197,10 @@ class ScrobbleSyncManager(
                 }
             } finally {
                 if (idsToDelete.isNotEmpty()) {
-                    pendingDao.deleteByIds(idsToDelete)
+                    // Chunking a 500 elementi per rispettare sempre il limite SQLite (999 variabili)
+                    idsToDelete.chunked(500).forEach { chunk ->
+                        pendingDao.deleteByIds(chunk)
+                    }
                     Log.d(tag, "Rimossi ${idsToDelete.size} scrobble dal database in batch")
                 }
             }

@@ -8,16 +8,13 @@ import java.security.MessageDigest
  */
 object LastFmConfig {
     @Volatile
-    private var customApiKey: String? = null
-
-    @Volatile
-    private var customSharedSecret: String? = null
+    private var customCredentials: Pair<String?, String?> = null to null
 
     val API_KEY: String
-        get() = customApiKey?.takeIf { it.isNotBlank() } ?: BuildConfig.LASTFM_API_KEY
+        get() = customCredentials.first?.takeIf { it.isNotBlank() } ?: BuildConfig.LASTFM_API_KEY
 
     val SHARED_SECRET: String
-        get() = customSharedSecret?.takeIf { it.isNotBlank() } ?: BuildConfig.LASTFM_SHARED_SECRET
+        get() = customCredentials.second?.takeIf { it.isNotBlank() } ?: BuildConfig.LASTFM_SHARED_SECRET
 
     const val BASE_URL = "https://ws.audioscrobbler.com/2.0/"
 
@@ -31,7 +28,10 @@ object LastFmConfig {
      * Indica se l'utente ha configurato chiavi API personalizzate dall'interfaccia dell'app.
      */
     val hasCustomKeys: Boolean
-        get() = !customApiKey.isNullOrBlank() && !customSharedSecret.isNullOrBlank()
+        get() {
+            val creds = customCredentials
+            return !creds.first.isNullOrBlank() && !creds.second.isNullOrBlank()
+        }
 
     /**
      * Verifica se le credenziali API sono disponibili (da configurazione utente o da BuildConfig).
@@ -40,11 +40,12 @@ object LastFmConfig {
         get() = API_KEY.isNotBlank() && SHARED_SECRET.isNotBlank()
 
     /**
-     * Imposta o rimuove le credenziali API personalizzate a runtime.
+     * Imposta o rimuove le credenziali API personalizzate a runtime in modo atomico.
      */
     fun setCustomCredentials(apiKey: String?, sharedSecret: String?) {
-        customApiKey = apiKey?.trim()?.takeIf { it.isNotBlank() }
-        customSharedSecret = sharedSecret?.trim()?.takeIf { it.isNotBlank() }
+        val cleanKey = apiKey?.trim()?.takeIf { it.isNotBlank() }
+        val cleanSecret = sharedSecret?.trim()?.takeIf { it.isNotBlank() }
+        customCredentials = cleanKey to cleanSecret
     }
 
     /**

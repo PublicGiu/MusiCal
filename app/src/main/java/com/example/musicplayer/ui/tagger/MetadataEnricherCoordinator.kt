@@ -86,20 +86,38 @@ class MetadataEnricherCoordinator(
     private val _lyricsFetchNotFoundTrackId = MutableStateFlow<Long?>(null)
     val lyricsFetchNotFoundTrackId: StateFlow<Long?> = _lyricsFetchNotFoundTrackId.asStateFlow()
 
-    private val pendingWrites = ConcurrentHashMap<AudioTrack, Pair<File, EnrichedMetadata>>()
+    private data class PendingWrite(
+        val file: File,
+        val metadata: EnrichedMetadata,
+        val includeLyrics: Boolean
+    )
+
+    private val pendingWrites = ConcurrentHashMap<AudioTrack, PendingWrite>()
     private var activeSearchJob: Job? = null
+    private var activeWriteJob: Job? = null
     private var unreleasedScanJob: Job? = null
     private var lyricsLoadJob: Job? = null
     private var lyricsOnlineFetchJob: Job? = null
     private var activeOnlineLyricsTrackId: Long? = null
 
-    private fun clearPendingWrites() {
-        pendingWrites.values.forEach { (file, _) ->
-            try {
-                if (file.exists()) file.delete()
-            } catch (_: Exception) {}
+    init {
+        scope.launch(Dispatchers.IO) {
+            storageWriteManager.cleanupStaleTempFiles()
         }
+    }
+
+    private fun clearPendingWrites() {
+        val filesToDelete = pendingWrites.values.map { it.file }
         pendingWrites.clear()
+        if (filesToDelete.isNotEmpty()) {
+            scope.launch(Dispatchers.IO) {
+                filesToDelete.forEach { file ->
+                    try {
+                        if (file.exists()) file.delete()
+                    } catch (_: Exception) {}
+                }
+            }
+        }
     }
 
     fun updateCurrentLyricsForTrack(track: AudioTrack?) {
@@ -117,9 +135,12 @@ class MetadataEnricherCoordinator(
             _currentLyrics.value = null
             return
         }
+        val targetId = track.id
         lyricsLoadJob = scope.launch(Dispatchers.IO) {
-            val loaded = lyricsRepository.getLyricsForTrack(track.id)
-            _currentLyrics.value = loaded
+            val loaded = lyricsRepository.getLyricsForTrack(targetId)
+            if (isActive) {
+                _currentLyrics.value = loaded
+            }
         }
     }
 
@@ -420,7 +441,7 @@ class MetadataEnricherCoordinator(
         val track = currentTrack ?: return
         scope.launch(Dispatchers.IO) {
             val updated = lyricsRepository.adjustOffset(track.id, offsetDeltaMs)
-            if (updated != null) {
+            if (updated != null && (_currentLyrics.value == null || _currentLyrics.value?.trackId == track.id)) {
                 _currentLyrics.value = updated
             }
         }
@@ -771,8 +792,9 @@ class MetadataEnricherCoordinator(
         metadata: EnrichedMetadata,
         options: EnricherOptions
     ) {
+        activeWriteJob?.cancel()
         _enricherState.value = EnricherUiState.Writing(1, 1, metadata.title)
-        scope.launch {
+        activeWriteJob = scope.launch {
             val effectiveMeta = if (
                 options.embedCover &&
                 (metadata.coverBytes == null || metadata.coverBytes.isEmpty()) &&
@@ -793,9 +815,13 @@ class MetadataEnricherCoordinator(
                 _enricherState.value = EnricherUiState.Error("Impossibile elaborare i frame audio.")
                 return@launch
             }
+            if (!isActive) {
+                preparedFile.delete()
+                return@launch
+            }
 
             clearPendingWrites()
-            pendingWrites[track] = Pair(preparedFile, effectiveMeta)
+            pendingWrites[track] = PendingWrite(preparedFile, effectiveMeta, options.includeLyrics)
 
             val intentSender = storageWriteManager.createWriteRequestIntentSender(listOf(track.uri))
             if (intentSender != null) {
@@ -813,6 +839,7 @@ class MetadataEnricherCoordinator(
         movedOutTracks: Map<Long, Pair<AudioTrack, EnrichedMetadata>>? = null,
         trackCustomOptions: Map<Long, EnricherOptions>? = null
     ) {
+        activeWriteJob?.cancel()
         val currentAlbumState = _enricherState.value as? EnricherUiState.ReviewAlbum
         val isSeparationMode = currentAlbumState?.isSeparationMode == true
         val customAlbumCoverBytes = currentAlbumState?.customAlbumCoverBytes?.takeIf { it.isNotEmpty() }
@@ -821,7 +848,7 @@ class MetadataEnricherCoordinator(
         val totalToProcess = album.tracks.size + effectiveMovedOut.size
 
         _enricherState.value = EnricherUiState.Writing(1, totalToProcess.coerceAtLeast(1), "Elaborazione file...")
-        scope.launch {
+        activeWriteJob = scope.launch {
             clearPendingWrites()
             val urisToAuthorize = mutableListOf<Uri>()
             val downloadedCoverCache = mutableMapOf<String, ByteArray>()
@@ -871,7 +898,11 @@ class MetadataEnricherCoordinator(
                 }
                 val prepared = storageWriteManager.prepareTrackInCache(track, meta, trackOpts)
                 if (prepared != null) {
-                    pendingWrites[track] = Pair(prepared, meta)
+                    if (!isActive) {
+                        prepared.delete()
+                        return@launch
+                    }
+                    pendingWrites[track] = PendingWrite(prepared, meta, trackOpts.includeLyrics)
                     urisToAuthorize.add(track.uri)
                 }
             }
@@ -892,7 +923,11 @@ class MetadataEnricherCoordinator(
                     }
                     val prepared = storageWriteManager.prepareTrackInCache(movedTrack, movedMeta, trackOpts)
                     if (prepared != null) {
-                        pendingWrites[movedTrack] = Pair(prepared, movedMeta)
+                        if (!isActive) {
+                            prepared.delete()
+                            return@launch
+                        }
+                        pendingWrites[movedTrack] = PendingWrite(prepared, movedMeta, trackOpts.includeLyrics)
                         urisToAuthorize.add(movedTrack.uri)
                     }
                 }
@@ -915,7 +950,7 @@ class MetadataEnricherCoordinator(
     fun onWritePermissionResult(isGranted: Boolean) {
         _writeRequestIntentSender.value = null
         if (isGranted) {
-            scope.launch {
+            activeWriteJob = scope.launch {
                 executePendingWrites()
             }
         } else {
@@ -930,16 +965,16 @@ class MetadataEnricherCoordinator(
         val total = snapshot.size
         var current = 0
         var successCount = 0
-        val appliedMetadataMap = snapshot.map { (track, pair) -> track.id to pair.second }.toMap()
+        val appliedMetadataMap = snapshot.map { (track, pw) -> track.id to pw.metadata }.toMap()
 
         val unreleasedToMark = mutableListOf<AudioTrack>()
         val officialToUnmark = mutableListOf<AudioTrack>()
 
-        snapshot.forEach { (track, pair) ->
-            val (file, metadata) = pair
+        snapshot.forEach { (track, pw) ->
+            val (file, metadata, includeLyrics) = pw
             current++
             _enricherState.value = EnricherUiState.Writing(current, total, metadata.title)
-            val ok = storageWriteManager.commitTrackWrite(track, file, metadata)
+            val ok = storageWriteManager.commitTrackWrite(track, file, metadata, includeLyrics)
             if (ok) {
                 successCount++
                 if (metadata.isUnreleased || isUnreleasedAlbumTitle(metadata.album)) {
@@ -1120,6 +1155,8 @@ class MetadataEnricherCoordinator(
     fun closeEnricher() {
         activeSearchJob?.cancel()
         activeSearchJob = null
+        activeWriteJob?.cancel()
+        activeWriteJob = null
         clearPendingWrites()
         _enricherState.value = EnricherUiState.Idle
         _writeRequestIntentSender.value = null

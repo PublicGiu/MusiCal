@@ -32,6 +32,7 @@ class PlaybackService : MediaSessionService() {
 
     private var player: ExoPlayer? = null
     private var mediaSession: MediaSession? = null
+    private var bitmapLoader: Media3BitmapLoader? = null
     private var isForegroundActive = false
 
     @OptIn(UnstableApi::class)
@@ -122,14 +123,30 @@ class PlaybackService : MediaSessionService() {
         }
 
         // Configurazione del BitmapLoader per copertine su notifiche e lock screen
-        val bitmapLoader = Media3BitmapLoader(this)
+        val loader = Media3BitmapLoader(this)
+        bitmapLoader = loader
 
         // Configurazione della MediaSession associata al ForwardingPlayer
         // con verifica del chiamante e restrizione dei comandi concessi (CWE-284)
         mediaSession = MediaSession.Builder(this, autoPlayForwardingPlayer)
             .setSessionActivity(sessionActivityPendingIntent)
-            .setBitmapLoader(bitmapLoader)
+            .setBitmapLoader(loader)
             .setCallback(object : MediaSession.Callback {
+                override fun onDisconnected(
+                    session: MediaSession,
+                    controller: MediaSession.ControllerInfo
+                ) {
+                    if (isSelfOrNotificationController(session, controller)) {
+                        // Ripristina il volume se la UI si disconnette durante un fade-out dello Sleep Timer
+                        player?.let { p ->
+                            if (p.volume < 0.99f) {
+                                p.volume = 1.0f
+                            }
+                        }
+                    }
+                    super.onDisconnected(session, controller)
+                }
+
                 override fun onConnect(
                     session: MediaSession,
                     controller: MediaSession.ControllerInfo
@@ -203,17 +220,22 @@ class PlaybackService : MediaSessionService() {
     @OptIn(UnstableApi::class)
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val result = super.onStartCommand(intent, flags, startId)
-        if (intent?.action == ACTION_START_FOREGROUND && !isForegroundActive) {
-            promoteToForegroundWithFallbackNotification()
+        if (intent?.action == ACTION_START_FOREGROUND) {
+            val token = intent.getStringExtra(EXTRA_INTERNAL_TOKEN)
+            if (token == INTERNAL_FOREGROUND_TOKEN) {
+                // Chiamata idempotente obbligatoria per rispettare sempre il contratto startForegroundService()
+                // su Android 16 anche dopo pausa/ripresa in cui Media3 ha rimosso lo stato foreground.
+                promoteToForegroundWithFallbackNotification()
+            } else if (player?.playWhenReady != true) {
+                stopSelfResult(startId)
+            }
         }
         return result
     }
 
     @OptIn(UnstableApi::class)
     override fun onUpdateNotification(session: MediaSession, startInForegroundRequired: Boolean) {
-        if (startInForegroundRequired) {
-            isForegroundActive = true
-        }
+        isForegroundActive = startInForegroundRequired
         super.onUpdateNotification(session, startInForegroundRequired)
     }
 
@@ -281,6 +303,8 @@ class PlaybackService : MediaSessionService() {
     override fun onDestroy() {
         isForegroundActive = false
         EqualizerManager.release()
+        bitmapLoader?.close()
+        bitmapLoader = null
         mediaSession?.run {
             player.release()
             release()
@@ -292,6 +316,8 @@ class PlaybackService : MediaSessionService() {
 
     companion object {
         const val ACTION_START_FOREGROUND = "com.example.musicplayer.action.START_FOREGROUND"
+        const val EXTRA_INTERNAL_TOKEN = "com.example.musicplayer.extra.INTERNAL_TOKEN"
+        internal val INTERNAL_FOREGROUND_TOKEN: String = java.util.UUID.randomUUID().toString()
         const val CHANNEL_ID = "musical_playback_channel"
         const val FALLBACK_NOTIFICATION_ID = 1001
 

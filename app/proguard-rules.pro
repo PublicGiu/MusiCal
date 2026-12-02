@@ -1,40 +1,12 @@
-# Proguard rules for personal audio player (Android 16 / API 36)
-
-# --- Room Database Rules ---
--keepclassmembers class * extends androidx.room.RoomDatabase {
-    <init>();
-}
--keep class * extends androidx.room.RoomDatabase
--keep class * implements androidx.room.RoomOpenDelegate
--dontwarn androidx.room.paging.**
-
-# --- Data Models and Room Entities ---
--keep class com.example.musicplayer.data.** { *; }
--keep class com.example.musicplayer.data.lastfm.cache.** { *; }
-
-# --- AndroidX Media3 / ExoPlayer ---
--keep class androidx.media3.session.** { *; }
--keep class androidx.media3.exoplayer.** { *; }
--keep class androidx.media3.common.** { *; }
--dontwarn androidx.media3.**
-
-# --- OkHttp and Okio ---
--dontwarn okhttp3.**
--dontwarn okio.**
--dontwarn javax.annotation.**
--dontwarn org.conscrypt.**
--keepnames class okhttp3.internal.publicsuffix.PublicSuffixDatabase
-
-# --- Coil Image Loading ---
--dontwarn coil.**
--keep class coil.** { *; }
-
-# --- Kotlin Coroutines ---
--dontwarn kotlinx.coroutines.**
--keepnames class kotlinx.coroutines.internal.MainDispatcherFactory {}
--keepnames class kotlinx.coroutines.CoroutineExceptionHandler {}
+# Proguard / R8 rules for MusiCal (Android 16 / API 36)
+# AndroidX Media3, Room (KSP), Coil, OkHttp e Kotlin Coroutines includono già
+# le proprie consumer rules negli AAR: evitare wildcard package-wide consente a R8
+# di rimuovere codice morto (es. renderer video/DASH/HLS non usati) e ottimizzare l'APK.
 
 # --- Audio Tagging (jaudiotagger) ---
+# Sopprime riferimenti Java Desktop AWT/ImageIO assenti su Android e preserva
+# i frame ID3v2 istanziati via Class.forName(...)
+-dontwarn java.awt.**
+-dontwarn javax.imageio.**
 -dontwarn org.jaudiotagger.**
--keep class org.jaudiotagger.** { *; }
--keepclassmembers class org.jaudiotagger.** { *; }
+-keep class org.jaudiotagger.tag.id3.framebody.** { <init>(...); }

@@ -173,30 +173,7 @@ class LibraryCacheRepository(
             rootObj.put("albums", albumsArray)
 
             val bytes = rootObj.toString().toByteArray(Charsets.UTF_8)
-            val fos = atomicFile.startWrite()
-            try {
-                fos.write(bytes)
-                atomicFile.finishWrite(fos)
-            } catch (e: Exception) {
-                Log.e("LibraryCacheRepository", "Errore durante il salvataggio della cache libreria", e)
-                atomicFile.failWrite(fos)
-            }
-
-            // Fallback per filesystem che richiedono rename esplicito (es. Windows NTFS o test)
-            val newFile = File(cacheFile.parentFile, "${cacheFile.name}.new")
-            if (newFile.exists()) {
-                java.nio.file.Files.move(
-                    newFile.toPath(),
-                    cacheFile.toPath(),
-                    java.nio.file.StandardCopyOption.REPLACE_EXISTING
-                )
-            }
-            val backupFile = File(cacheFile.parentFile, "${cacheFile.name}.bak")
-            if (backupFile.exists() && cacheFile.exists()) {
-                try {
-                    java.nio.file.Files.deleteIfExists(backupFile.toPath())
-                } catch (_: Exception) {}
-            }
+            atomicFile.writeBytesSafely(cacheFile, bytes, "LibraryCacheRepository")
         } catch (e: Exception) {
             Log.e("LibraryCacheRepository", "Eccezione durante la serializzazione della cache libreria", e)
         }

@@ -867,9 +867,10 @@ fun MainScreen(
 
     var hasPermissions by remember {
         mutableStateOf(
-            requiredPermissions.all {
-                ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
-            }
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.READ_MEDIA_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
         )
     }
 
@@ -899,9 +900,12 @@ fun MainScreen(
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { permissionsMap ->
-        val audioGranted = permissionsMap[Manifest.permission.READ_MEDIA_AUDIO] == true
-        val notifGranted = permissionsMap[Manifest.permission.POST_NOTIFICATIONS] == true
-        hasPermissions = audioGranted && notifGranted
+        val audioGranted = permissionsMap[Manifest.permission.READ_MEDIA_AUDIO] == true ||
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.READ_MEDIA_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+        hasPermissions = audioGranted
         if (audioGranted) {
             viewModel.loadTracks()
             viewModel.loadPlaylists()
@@ -913,10 +917,9 @@ fun MainScreen(
         if (!hasPermissions) {
             permissionLauncher.launch(requiredPermissions)
         } else {
-            if (tracks.isEmpty()) {
-                viewModel.loadTracks()
-                viewModel.loadPlaylists()
-            }
+            // Rivalida sempre da MediaStore all'avvio (pattern Stale-While-Revalidate)
+            // anche se library_cache.json ha già popolato la lista istantaneamente
+            viewModel.revalidateLibraryOnStartup()
         }
         viewModel.checkForUpdates(isManual = false)
     }

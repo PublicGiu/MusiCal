@@ -42,27 +42,47 @@ class LastFmSessionManager(context: Context) {
     private var cachedSessionKey: String? = null
     @Volatile
     private var isSessionKeyLoaded: Boolean = false
+    @Volatile
+    private var cachedCustomApiKey: String? = null
+    @Volatile
+    private var isCustomApiKeyLoaded: Boolean = false
+    @Volatile
+    private var cachedCustomSharedSecret: String? = null
+    @Volatile
+    private var isCustomSharedSecretLoaded: Boolean = false
+    @Volatile
+    private var cachedSecretKey: SecretKey? = null
+    private val keyStoreLock = Any()
 
-    init {
+    fun syncCustomCredentialsToConfig() {
         LastFmConfig.setCustomCredentials(
             apiKey = getCustomApiKey(),
             sharedSecret = getCustomSharedSecret()
         )
     }
 
-    fun saveCustomApiCredentials(apiKey: String, sharedSecret: String) {
+    fun saveCustomApiCredentials(apiKey: String, sharedSecret: String): Boolean {
         val cleanKey = apiKey.trim()
         val cleanSecret = sharedSecret.trim()
-        val encryptedKey = encryptValue(cleanKey) ?: return
-        val encryptedSecret = encryptValue(cleanSecret) ?: return
+        val encryptedKey = encryptValue(cleanKey) ?: return false
+        val encryptedSecret = encryptValue(cleanSecret) ?: return false
+        cachedCustomApiKey = cleanKey
+        isCustomApiKeyLoaded = true
+        cachedCustomSharedSecret = cleanSecret
+        isCustomSharedSecretLoaded = true
         prefs.edit()
             .putString(KEY_CUSTOM_API_KEY, encryptedKey)
             .putString(KEY_CUSTOM_SHARED_SECRET, encryptedSecret)
             .apply()
         LastFmConfig.setCustomCredentials(cleanKey, cleanSecret)
+        return true
     }
 
     fun clearCustomApiCredentials() {
+        cachedCustomApiKey = null
+        isCustomApiKeyLoaded = true
+        cachedCustomSharedSecret = null
+        isCustomSharedSecretLoaded = true
         prefs.edit()
             .remove(KEY_CUSTOM_API_KEY)
             .remove(KEY_CUSTOM_SHARED_SECRET)
@@ -70,18 +90,31 @@ class LastFmSessionManager(context: Context) {
         LastFmConfig.setCustomCredentials(null, null)
     }
 
-    fun getCustomApiKey(): String? = readProtectedString(KEY_CUSTOM_API_KEY)
+    fun getCustomApiKey(): String? {
+        if (isCustomApiKeyLoaded) return cachedCustomApiKey
+        val loaded = readProtectedString(KEY_CUSTOM_API_KEY)
+        cachedCustomApiKey = loaded
+        isCustomApiKeyLoaded = true
+        return loaded
+    }
 
-    fun getCustomSharedSecret(): String? = readProtectedString(KEY_CUSTOM_SHARED_SECRET)
+    fun getCustomSharedSecret(): String? {
+        if (isCustomSharedSecretLoaded) return cachedCustomSharedSecret
+        val loaded = readProtectedString(KEY_CUSTOM_SHARED_SECRET)
+        cachedCustomSharedSecret = loaded
+        isCustomSharedSecretLoaded = true
+        return loaded
+    }
 
-    fun saveSession(username: String, sessionKey: String) {
-        val encryptedSessionKey = encryptValue(sessionKey) ?: return
+    fun saveSession(username: String, sessionKey: String): Boolean {
+        val encryptedSessionKey = encryptValue(sessionKey) ?: return false
         cachedSessionKey = sessionKey
         isSessionKeyLoaded = true
         prefs.edit()
             .putString(KEY_USERNAME, username)
             .putString(KEY_SESSION_KEY, encryptedSessionKey)
             .apply()
+        return true
     }
 
     fun saveAvatarInfo(path: String?, hash: String?) {
@@ -140,41 +173,73 @@ class LastFmSessionManager(context: Context) {
         return null
     }
 
-    private fun getOrCreateSecretKey(): SecretKey {
-        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        val existingKey = (keyStore.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)?.secretKey
-        if (existingKey != null) {
-            return existingKey
+    private fun getOrCreateSecretKey(forceRegenerate: Boolean = false): SecretKey {
+        if (!forceRegenerate) {
+            cachedSecretKey?.let { return it }
         }
-        val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
-        val spec = KeyGenParameterSpec.Builder(
-            KEY_ALIAS,
-            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
-        )
-            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-            .setKeySize(256)
-            .setRandomizedEncryptionRequired(true)
-            .build()
-        keyGenerator.init(spec)
-        return keyGenerator.generateKey()
+        return synchronized(keyStoreLock) {
+            if (!forceRegenerate) {
+                cachedSecretKey?.let { return@synchronized it }
+            }
+            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            if (forceRegenerate) {
+                try {
+                    keyStore.deleteEntry(KEY_ALIAS)
+                } catch (_: Exception) {}
+                cachedSecretKey = null
+            } else {
+                val existingKey = try {
+                    (keyStore.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)?.secretKey
+                } catch (_: Exception) {
+                    try { keyStore.deleteEntry(KEY_ALIAS) } catch (_: Exception) {}
+                    null
+                }
+                if (existingKey != null) {
+                    cachedSecretKey = existingKey
+                    return@synchronized existingKey
+                }
+            }
+            val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+            val spec = KeyGenParameterSpec.Builder(
+                KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .setRandomizedEncryptionRequired(true)
+                .build()
+            keyGenerator.init(spec)
+            val generated = keyGenerator.generateKey()
+            cachedSecretKey = generated
+            generated
+        }
     }
 
     private fun encryptValue(plainText: String): String? {
         if (plainText.isEmpty()) return ""
         return try {
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateSecretKey())
-            val iv = cipher.iv
-            val cipherBytes = cipher.doFinal(plainText.toByteArray(StandardCharsets.UTF_8))
-            val combined = ByteArray(1 + iv.size + cipherBytes.size)
-            combined[0] = iv.size.toByte()
-            System.arraycopy(iv, 0, combined, 1, iv.size)
-            System.arraycopy(cipherBytes, 0, combined, 1 + iv.size, cipherBytes.size)
-            ENCRYPTED_PREFIX + Base64.encodeToString(combined, Base64.NO_WRAP)
-        } catch (e: Exception) {
-            null
+            encryptWithKey(plainText, getOrCreateSecretKey(forceRegenerate = false))
+        } catch (_: Exception) {
+            // Self-healing in caso di chiave KeyStore invalidata
+            try {
+                encryptWithKey(plainText, getOrCreateSecretKey(forceRegenerate = true))
+            } catch (_: Exception) {
+                null
+            }
         }
+    }
+
+    private fun encryptWithKey(plainText: String, key: SecretKey): String {
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, key)
+        val iv = cipher.iv
+        val cipherBytes = cipher.doFinal(plainText.toByteArray(StandardCharsets.UTF_8))
+        val combined = ByteArray(1 + iv.size + cipherBytes.size)
+        combined[0] = iv.size.toByte()
+        System.arraycopy(iv, 0, combined, 1, iv.size)
+        System.arraycopy(cipherBytes, 0, combined, 1 + iv.size, cipherBytes.size)
+        return ENCRYPTED_PREFIX + Base64.encodeToString(combined, Base64.NO_WRAP)
     }
 
     private fun decryptValue(encodedPayload: String): String? {

@@ -165,15 +165,37 @@ class ArtistInfoRepository(
             }
         }
 
+        val key = clean.lowercase(Locale.ROOT)
         val fetched = fetchArtistInfoRemote(clean, referenceTrackTitles, referenceAlbumTitles)
-        memoryCache[clean.lowercase()] = fetched
+        val merged = mergeFetchedIntoCache(key, fetched)
         saveCacheToDisk()
-        emit(fetched)
+        emit(merged)
 
         artistUpdates.filter { it.equals(clean, ignoreCase = true) }.collect {
-            memoryCache[clean.lowercase()]?.let { emit(it) }
+            memoryCache[key]?.let { emit(it) }
         }
     }.flowOn(Dispatchers.IO)
+
+    /**
+     * Unisce atomicamente un [ArtistInfo] remoto nella cache in memoria preservando eventuali
+     * personalizzazioni manuali (`isCustomPhoto`, `isCustomBio`) salvate dall'utente mentre
+     * la richiesta di rete era in volo (previene race TOCTOU).
+     */
+    private fun mergeFetchedIntoCache(key: String, fetched: ArtistInfo): ArtistInfo {
+        return memoryCache.compute(key) { _, current ->
+            if (current == null) {
+                fetched
+            } else {
+                fetched.copy(
+                    photoUrl = if (current.isCustomPhoto) current.photoUrl else fetched.photoUrl,
+                    isCustomPhoto = current.isCustomPhoto,
+                    biography = if (current.isCustomBio) current.biography else fetched.biography,
+                    source = if (current.isCustomBio) current.source else fetched.source,
+                    isCustomBio = current.isCustomBio
+                )
+            }
+        } ?: fetched
+    }
 
     /**
      * Recupera le informazioni dell'artista in modo asincrono disambiguando eventuali omonimie
@@ -208,41 +230,59 @@ class ArtistInfoRepository(
             return@withContext cached
         }
 
+        val key = clean.lowercase(Locale.ROOT)
         val fetched = fetchArtistInfoRemote(clean, referenceTrackTitles, referenceAlbumTitles)
-        memoryCache[clean.lowercase()] = fetched
+        val merged = mergeFetchedIntoCache(key, fetched)
         saveCacheToDisk()
-        fetched
+        merged
+    }
+
+    private fun deletePreviousCustomPhotos(customDir: File, prefix: String, keepFileName: String) {
+        customDir.listFiles { file ->
+            file.isFile && file.name.startsWith(prefix) && file.name != keepFileName
+        }?.forEach { runCatching { it.delete() } }
     }
 
     /**
      * Imposta un'immagine personalizzata per l'artista da un Uri (Galleria o file locale).
-     * L'immagine viene copiata nello storage interno dell'app per garantire persistenza permanente.
+     * L'immagine viene copiata nello storage interno dell'app con nome univoco (timestamp)
+     * per invalidare immediatamente la cache Coil e garantire persistenza permanente.
      */
     suspend fun setCustomArtistPhoto(artistName: String, uri: Uri): ArtistInfo = withContext(Dispatchers.IO) {
         ensureCacheLoaded()
         val clean = cleanArtistName(artistName)
+        val key = clean.lowercase(Locale.ROOT)
         val customDir = File(context.filesDir, "custom_artists").apply { if (!exists()) mkdirs() }
-        val customFile = File(customDir, "${clean.lowercase().hashCode()}_photo.jpg")
+        val prefix = "${key.hashCode()}_photo"
+        val customFile = File(customDir, "${prefix}_${System.currentTimeMillis()}.jpg")
 
+        var copiedOk = false
         try {
             context.contentResolver.openInputStream(uri)?.use { input ->
                 customFile.outputStream().use { output ->
                     input.copyTo(output)
                 }
             }
+            copiedOk = customFile.exists() && customFile.length() > 0L
         } catch (e: Exception) {
             Log.e(tag, "Errore salvataggio foto personalizzata per '$clean'", e)
+            runCatching { customFile.delete() }
         }
 
-        val existing = memoryCache[clean.lowercase()] ?: ArtistInfo(name = clean)
+        val existing = memoryCache[key] ?: ArtistInfo(name = clean)
+        if (!copiedOk) {
+            return@withContext existing
+        }
+
+        deletePreviousCustomPhotos(customDir, prefix, customFile.name)
         val updated = existing.copy(
             photoUrl = customFile.toURI().toString(),
             isCustomPhoto = true,
             lastUpdated = System.currentTimeMillis()
         )
-        memoryCache[clean.lowercase()] = updated
+        memoryCache[key] = updated
         saveCacheToDisk()
-        artistUpdates.emit(clean.lowercase())
+        artistUpdates.emit(key)
         updated
     }
 
@@ -252,8 +292,10 @@ class ArtistInfoRepository(
     suspend fun setCustomArtistAlbumCover(artistName: String, albumArtUri: Uri): ArtistInfo = withContext(Dispatchers.IO) {
         ensureCacheLoaded()
         val clean = cleanArtistName(artistName)
+        val key = clean.lowercase(Locale.ROOT)
         val customDir = File(context.filesDir, "custom_artists").apply { if (!exists()) mkdirs() }
-        val customFile = File(customDir, "${clean.lowercase().hashCode()}_photo.jpg")
+        val prefix = "${key.hashCode()}_photo"
+        val customFile = File(customDir, "${prefix}_${System.currentTimeMillis()}.jpg")
 
         try {
             context.contentResolver.openInputStream(albumArtUri)?.use { input ->
@@ -263,10 +305,12 @@ class ArtistInfoRepository(
             }
         } catch (e: Exception) {
             Log.e(tag, "Errore copia copertina album come foto artista per '$clean'", e)
+            runCatching { customFile.delete() }
         }
 
-        val existing = memoryCache[clean.lowercase()] ?: ArtistInfo(name = clean)
-        val photoPath = if (customFile.exists() && customFile.length() > 0) {
+        val existing = memoryCache[key] ?: ArtistInfo(name = clean)
+        val photoPath = if (customFile.exists() && customFile.length() > 0L) {
+            deletePreviousCustomPhotos(customDir, prefix, customFile.name)
             customFile.toURI().toString()
         } else {
             albumArtUri.toString()
@@ -276,9 +320,9 @@ class ArtistInfoRepository(
             isCustomPhoto = true,
             lastUpdated = System.currentTimeMillis()
         )
-        memoryCache[clean.lowercase()] = updated
+        memoryCache[key] = updated
         saveCacheToDisk()
-        artistUpdates.emit(clean.lowercase())
+        artistUpdates.emit(key)
         updated
     }
 
@@ -1228,25 +1272,7 @@ class ArtistInfoRepository(
             }
 
             val bytes = root.toString().toByteArray(Charsets.UTF_8)
-            val fos = atomicFile.startWrite()
-            try {
-                fos.write(bytes)
-                atomicFile.finishWrite(fos)
-            } catch (e: Exception) {
-                atomicFile.failWrite(fos)
-                throw e
-            }
-
-            val newFile = File(cacheFile.parentFile, "${cacheFile.name}.new")
-            if (newFile.exists()) {
-                java.nio.file.Files.move(newFile.toPath(), cacheFile.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
-            }
-            val backupFile = File(cacheFile.parentFile, "${cacheFile.name}.bak")
-            if (backupFile.exists() && cacheFile.exists()) {
-                try {
-                    java.nio.file.Files.deleteIfExists(backupFile.toPath())
-                } catch (_: Exception) {}
-            }
+            atomicFile.writeBytesSafely(cacheFile, bytes, tag)
         } catch (e: Exception) {
             Log.e(tag, "Errore durante il salvataggio di artist_cache.json", e)
         }

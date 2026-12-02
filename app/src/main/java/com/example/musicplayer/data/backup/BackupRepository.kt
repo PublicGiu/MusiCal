@@ -51,15 +51,23 @@ class BackupRepository(
         uri: Uri,
         libraryTracks: List<AudioTrack>
     ): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
             val json = buildBackupJson(libraryTracks)
-            val bytes = json.toString(2).toByteArray(StandardCharsets.UTF_8)
+            val bytes = json.toString().toByteArray(StandardCharsets.UTF_8)
+            if (bytes.size > MAX_BACKUP_BYTES) {
+                return@withContext Result.failure(BackupException(BackupErrorCode.FILE_TOO_LARGE))
+            }
             val outputStream = context.contentResolver.openOutputStream(uri)
-                ?: throw BackupException(BackupErrorCode.IO_ERROR)
-            outputStream.use { stream ->
+                ?: return@withContext Result.failure(BackupException(BackupErrorCode.IO_ERROR))
+            java.io.BufferedOutputStream(outputStream, 64 * 1024).use { stream ->
                 stream.write(bytes)
                 stream.flush()
             }
+            Result.success(Unit)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
         }
     }
 
@@ -67,16 +75,20 @@ class BackupRepository(
         uri: Uri,
         libraryTracks: List<AudioTrack>
     ): Result<ImportSummary> = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
             val inputStream = context.contentResolver.openInputStream(uri)
-                ?: throw BackupException(BackupErrorCode.IO_ERROR)
+                ?: return@withContext Result.failure(BackupException(BackupErrorCode.IO_ERROR))
             val text = inputStream.use { readBoundedUtf8(it) }
             val root = try {
                 JSONObject(text)
             } catch (e: org.json.JSONException) {
-                throw BackupException(BackupErrorCode.INVALID_FORMAT, e)
+                return@withContext Result.failure(BackupException(BackupErrorCode.INVALID_FORMAT, e))
             }
-            importBackupJson(root, libraryTracks)
+            Result.success(importBackupJson(root, libraryTracks))
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
         }
     }
 
@@ -153,7 +165,14 @@ class BackupRepository(
             appPreferences.getEqualizerBandLevels()?.let { put("equalizerBandLevels", it) }
             put("bassBoostStrength", appPreferences.getBassBoostStrength())
             put("virtualizerStrength", appPreferences.getVirtualizerStrength())
-            put("ignoredDuplicateKeys", JSONArray(appPreferences.getIgnoredDuplicateKeys().sorted()))
+            put(
+                "ignoredDuplicateKeys",
+                JSONArray(
+                    appPreferences.getIgnoredDuplicateKeys()
+                        .filter { it.contains('|') }
+                        .sorted()
+                )
+            )
         }
 
         return JSONObject().apply {
@@ -439,7 +458,17 @@ class BackupRepository(
         }
         if (prefsObj.has("appLanguage")) {
             runCatching { AppLanguage.valueOf(prefsObj.optString("appLanguage")) }
-                .getOrNull()?.let { appPreferences.setAppLanguage(it) }
+                .getOrNull()?.let { lang ->
+                    appPreferences.setAppLanguage(lang)
+                    runCatching {
+                        val localeManager = context.getSystemService(android.app.LocaleManager::class.java)
+                        localeManager?.applicationLocales = if (lang == AppLanguage.SYSTEM) {
+                            android.os.LocaleList.getEmptyLocaleList()
+                        } else {
+                            android.os.LocaleList.forLanguageTags(lang.code)
+                        }
+                    }
+                }
         }
         if (prefsObj.has("dynamicColorEnabled")) {
             appPreferences.setDynamicColorEnabled(prefsObj.optBoolean("dynamicColorEnabled", false))
@@ -493,7 +522,7 @@ class BackupRepository(
             val keys = linkedSetOf<String>()
             for (i in 0 until arr.length()) {
                 val key = sanitize(arr.optString(i, ""))
-                if (key.isNotBlank()) keys.add(key)
+                if (key.isNotBlank() && key.contains('|')) keys.add(key)
             }
             if (keys.isNotEmpty()) {
                 appPreferences.addIgnoredDuplicateKeys(keys)

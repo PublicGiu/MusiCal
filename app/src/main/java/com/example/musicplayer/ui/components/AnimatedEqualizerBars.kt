@@ -34,91 +34,94 @@ fun AnimatedEqualizerBars(
     barCount: Int = 4,
     color: Color = MaterialTheme.colorScheme.primary
 ) {
-    val infiniteTransition = rememberInfiniteTransition(label = "EqualizerInfiniteTransition")
+    // Attiva l'InfiniteTransition solo quando isPlaying == true: in pausa 0 wake-up e 0 frame GPU.
+    // Tutti gli State<Float> vengono letti esclusivamente dentro Canvas (Draw phase, 0 ricomposizioni).
+    val bar1State: androidx.compose.runtime.State<Float>
+    val bar2State: androidx.compose.runtime.State<Float>
+    val bar3State: androidx.compose.runtime.State<Float>
+    val bar4State: androidx.compose.runtime.State<Float>
 
-    // Animazioni indipendenti per ogni barra con sfasamenti temporali asincroni
-    val rawBar1 by infiniteTransition.animateFloat(
-        initialValue = 0.25f,
-        targetValue = 0.90f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 440, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "EqualizerBar1"
-    )
+    if (isPlaying) {
+        val infiniteTransition = rememberInfiniteTransition(label = "EqualizerInfiniteTransition")
+        bar1State = infiniteTransition.animateFloat(
+            initialValue = 0.25f,
+            targetValue = 0.90f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 440, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "EqualizerBar1"
+        )
+        bar2State = infiniteTransition.animateFloat(
+            initialValue = 0.35f,
+            targetValue = 1.00f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 310, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "EqualizerBar2"
+        )
+        bar3State = infiniteTransition.animateFloat(
+            initialValue = 0.20f,
+            targetValue = 0.85f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 510, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "EqualizerBar3"
+        )
+        bar4State = infiniteTransition.animateFloat(
+            initialValue = 0.30f,
+            targetValue = 0.95f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 370, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "EqualizerBar4"
+        )
+    } else {
+        bar1State = animateFloatAsState(
+            targetValue = 0.28f,
+            animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+            label = "EqualizerBar1Rest"
+        )
+        bar2State = animateFloatAsState(
+            targetValue = 0.45f,
+            animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+            label = "EqualizerBar2Rest"
+        )
+        bar3State = animateFloatAsState(
+            targetValue = 0.32f,
+            animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+            label = "EqualizerBar3Rest"
+        )
+        bar4State = animateFloatAsState(
+            targetValue = 0.22f,
+            animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+            label = "EqualizerBar4Rest"
+        )
+    }
 
-    val rawBar2 by infiniteTransition.animateFloat(
-        initialValue = 0.35f,
-        targetValue = 1.00f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 310, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "EqualizerBar2"
-    )
-
-    val rawBar3 by infiniteTransition.animateFloat(
-        initialValue = 0.20f,
-        targetValue = 0.85f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 510, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "EqualizerBar3"
-    )
-
-    val rawBar4 by infiniteTransition.animateFloat(
-        initialValue = 0.30f,
-        targetValue = 0.95f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 370, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "EqualizerBar4"
-    )
-
-    // Transizione fluida verso lo stato di riposo quando la musica viene messa in pausa
-    val bar1Height by animateFloatAsState(
-        targetValue = if (isPlaying) rawBar1 else 0.28f,
-        animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
-        label = "AnimatedBar1Rest"
-    )
-    val bar2Height by animateFloatAsState(
-        targetValue = if (isPlaying) rawBar2 else 0.45f,
-        animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
-        label = "AnimatedBar2Rest"
-    )
-    val bar3Height by animateFloatAsState(
-        targetValue = if (isPlaying) rawBar3 else 0.32f,
-        animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
-        label = "AnimatedBar3Rest"
-    )
-    val bar4Height by animateFloatAsState(
-        targetValue = if (isPlaying) rawBar4 else 0.22f,
-        animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
-        label = "AnimatedBar4Rest"
-    )
+    val effectiveCount = if (barCount == 3) 3 else 4
 
     Canvas(
         modifier = modifier.size(24.dp)
     ) {
         val totalWidth = size.width
         val maxHeight = size.height
-
-        val barFractions = when (barCount) {
-            3 -> floatArrayOf(bar1Height, bar2Height, bar3Height)
-            else -> floatArrayOf(bar1Height, bar2Height, bar3Height, bar4Height)
-        }
-
-        val count = barFractions.size
-        // Calcolo dinamico dello spessore e della spaziatura delle barre
         val spacing = (totalWidth * 0.12f).coerceAtLeast(1.5f)
-        val availableWidth = totalWidth - (spacing * (count - 1))
-        val barWidth = (availableWidth / count).coerceAtLeast(2f)
+        val availableWidth = totalWidth - (spacing * (effectiveCount - 1))
+        val barWidth = (availableWidth / effectiveCount).coerceAtLeast(2f)
         val cornerRadius = CornerRadius(barWidth / 2f, barWidth / 2f)
 
-        for (i in 0 until count) {
-            val fraction = barFractions[i].coerceIn(0.12f, 1f)
+        for (i in 0 until effectiveCount) {
+            val rawFraction = when (i) {
+                0 -> bar1State.value
+                1 -> bar2State.value
+                2 -> bar3State.value
+                else -> bar4State.value
+            }
+            val fraction = rawFraction.coerceIn(0.12f, 1f)
             val barHeight = maxHeight * fraction
             val left = i * (barWidth + spacing)
             val top = maxHeight - barHeight

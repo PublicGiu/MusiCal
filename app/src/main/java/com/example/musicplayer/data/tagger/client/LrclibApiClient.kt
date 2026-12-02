@@ -39,9 +39,11 @@ class LrclibApiClient(
                 return@withContext Result.success(getResult)
             }
 
-            // Tentativo 2: Fallback su /api/search
-            val searchResult = searchLyrics(trackName, artistName)
+            // Tentativo 2: Fallback su /api/search con validazione di titolo, artista e durata
+            val searchResult = searchLyrics(trackName, artistName, durationSec)
             Result.success(searchResult)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -79,7 +81,11 @@ class LrclibApiClient(
         }
     }
 
-    private fun searchLyrics(trackName: String, artistName: String): LrclibResponse? {
+    private fun searchLyrics(
+        trackName: String,
+        artistName: String,
+        durationSec: Long?
+    ): LrclibResponse? {
         val query = "$artistName $trackName".trim()
         val encodedQuery = URLEncoder.encode(query, "UTF-8")
         val url = "$baseUrl/search?q=$encodedQuery"
@@ -103,20 +109,40 @@ class LrclibApiClient(
 
             if (jsonArray.length() == 0) return null
 
-            // Cerchiamo il primo risultato che abbia testi sincronizzati o testi semplici
-            var bestCandidate: LrclibResponse? = null
+            // Valida titolo, artista e durata per evitare di agganciare testi di altri brani
+            var bestPlainCandidate: LrclibResponse? = null
+            var bestInstrumentalCandidate: LrclibResponse? = null
             for (i in 0 until jsonArray.length()) {
-                val item = jsonArray.getJSONObject(i)
+                val item = jsonArray.optJSONObject(i) ?: continue
                 val parsed = parseLrclibJson(item)
+
+                val titleMatches = com.example.musicplayer.data.tagger.sanitizer.QuerySanitizer.titlesMatch(
+                    trackName,
+                    parsed.trackName
+                )
+                val artistMatches = artistName.isBlank() ||
+                    com.example.musicplayer.data.tagger.sanitizer.QuerySanitizer.artistsMatch(
+                        artistName,
+                        parsed.artistName
+                    )
+                val durationMatches = durationSec == null || durationSec <= 0L ||
+                    parsed.durationSec <= 0.0 ||
+                    kotlin.math.abs(parsed.durationSec - durationSec.toDouble()) <= 15.0
+
+                if (!titleMatches || !artistMatches || !durationMatches) continue
+
                 if (parsed.hasSyncedLyrics) {
-                    return parsed // Ottima corrispondenza con testi karaoke
+                    return parsed // Ottima corrispondenza validata con testi karaoke
                 }
-                if (bestCandidate == null && parsed.hasPlainLyrics) {
-                    bestCandidate = parsed
+                if (bestPlainCandidate == null && parsed.hasPlainLyrics) {
+                    bestPlainCandidate = parsed
+                }
+                if (bestInstrumentalCandidate == null && parsed.instrumental) {
+                    bestInstrumentalCandidate = parsed
                 }
             }
 
-            return bestCandidate ?: parseLrclibJson(jsonArray.getJSONObject(0))
+            return bestPlainCandidate ?: bestInstrumentalCandidate
         }
     }
 

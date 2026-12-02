@@ -42,7 +42,7 @@ fun alphabeticalSortKey(text: String): String {
             }
         }
         if (allAscii) {
-            return "1" + text.lowercase(Locale.ROOT)
+            return "1" + text.trimEnd().lowercase(Locale.ROOT)
         }
     }
 
@@ -95,7 +95,9 @@ fun List<AudioTrack>.sortTracks(
     isAscending: Boolean = true
 ): List<AudioTrack> {
     val list = when (sortOption) {
-        SortOption.ALPHABETICAL -> sortedBy { alphabeticalSortKey(it.title) }
+        SortOption.ALPHABETICAL -> map { it to alphabeticalSortKey(it.title) }
+            .sortedBy { it.second }
+            .map { it.first }
         SortOption.RECENTLY_PLAYED -> sortedByDescending { stats[it.id]?.lastPlayedTimestamp ?: 0L }
         SortOption.RECENTLY_ADDED -> sortedByDescending { it.dateAdded }
         SortOption.MOST_PLAYED -> sortedByDescending { stats[it.id]?.playCount ?: 0 }
@@ -112,10 +114,18 @@ fun List<Album>.sortAlbums(
     isAscending: Boolean = true
 ): List<Album> {
     val list = when (sortOption) {
-        SortOption.ALPHABETICAL -> sortedBy { alphabeticalSortKey(it.title) }
-        SortOption.RECENTLY_PLAYED -> sortedByDescending { it.tracks.maxOfOrNull { t -> stats[t.id]?.lastPlayedTimestamp ?: 0L } ?: 0L }
-        SortOption.RECENTLY_ADDED -> sortedByDescending { it.tracks.maxOfOrNull { t -> t.dateAdded } ?: 0L }
-        SortOption.MOST_PLAYED -> sortedByDescending { it.tracks.sumOf { t -> stats[t.id]?.playCount ?: 0 } }
+        SortOption.ALPHABETICAL -> map { it to alphabeticalSortKey(it.title) }
+            .sortedBy { it.second }
+            .map { it.first }
+        SortOption.RECENTLY_PLAYED -> map { album ->
+            album to (album.tracks.maxOfOrNull { t -> stats[t.id]?.lastPlayedTimestamp ?: 0L } ?: 0L)
+        }.sortedByDescending { it.second }.map { it.first }
+        SortOption.RECENTLY_ADDED -> map { album ->
+            album to (album.tracks.maxOfOrNull { t -> t.dateAdded } ?: 0L)
+        }.sortedByDescending { it.second }.map { it.first }
+        SortOption.MOST_PLAYED -> map { album ->
+            album to album.tracks.sumOf { t -> stats[t.id]?.playCount ?: 0 }
+        }.sortedByDescending { it.second }.map { it.first }
     }
     return if (isAscending) list else list.reversed()
 }
@@ -135,10 +145,16 @@ fun List<Playlist>.sortPlaylists(
     val others = filterNot { it.id == FAVORITES_PLAYLIST_ID }
 
     val sortedOthers = when (sortOption) {
-        SortOption.ALPHABETICAL -> others.sortedBy { alphabeticalSortKey(it.name) }
-        SortOption.RECENTLY_PLAYED -> others.sortedByDescending { it.trackIds.maxOfOrNull { id -> stats[id]?.lastPlayedTimestamp ?: 0L } ?: 0L }
+        SortOption.ALPHABETICAL -> others.map { it to alphabeticalSortKey(it.name) }
+            .sortedBy { it.second }
+            .map { it.first }
+        SortOption.RECENTLY_PLAYED -> others.map { pl ->
+            pl to (pl.trackIds.maxOfOrNull { id -> stats[id]?.lastPlayedTimestamp ?: 0L } ?: 0L)
+        }.sortedByDescending { it.second }.map { it.first }
         SortOption.RECENTLY_ADDED -> others
-        SortOption.MOST_PLAYED -> others.sortedByDescending { it.trackIds.sumOf { id -> stats[id]?.playCount ?: 0 } }
+        SortOption.MOST_PLAYED -> others.map { pl ->
+            pl to pl.trackIds.sumOf { id -> stats[id]?.playCount ?: 0 }
+        }.sortedByDescending { it.second }.map { it.first }
     }
     val directedOthers = if (isAscending) sortedOthers else sortedOthers.reversed()
 

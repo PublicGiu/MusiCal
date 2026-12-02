@@ -235,18 +235,24 @@ object QuerySanitizer {
         return abs(actualSec - candidateDurationSec) <= toleranceSec
     }
 
+    private val FILENAME_TRACK_NUM_REGEX = Regex("""^(?:(\d{1,2})[-_.])?(\d{1,3})\s*[-_.]+\s*""")
+    private val FILENAME_ZERO_PADDED_TRACK_NUM_REGEX = Regex("""^(?:(\d{1,2})[-_.])?(0\d{1,2})\s+""")
+    private val NON_ALPHANUM_SPACE_REGEX = Regex("""[^a-z0-9\s]""")
+    private val FEAT_PARENS_PREFIX_REGEX = Regex("""[\(\[]\s*(feat\.?|ft\.?|featuring|with)\s+""", RegexOption.IGNORE_CASE)
+    private val EXPLICIT_UNRELEASED_WORD_REGEX = Regex("""(?i)(?:^|[\s\-–—_(.\[])(unreleased|leaked)(?:$|[\s\-–—_).\]]|\.(?:mp3|flac|m4a|ogg|wav|aac|opus|wma)$)""")
+
     /**
      * Estrae un eventuale numero di traccia all'inizio del nome file (es. "01 - Track.mp3", "04. Track.mp3", "1-05 Song.flac").
      */
     fun extractTrackNumberFromFileName(displayName: String): Int? {
         val trimmed = displayName.trim()
-        val match1 = Regex("""^(?:(\d{1,2})[-_.])?(\d{1,3})\s*[-_.]+\s*""").find(trimmed)
+        val match1 = FILENAME_TRACK_NUM_REGEX.find(trimmed)
         if (match1 != null) {
             val numStr = match1.groupValues[2].ifBlank { match1.groupValues[1] }
             val num = numStr.toIntOrNull()
             if (num != null && num in 1..999) return num
         }
-        val matchZeroPadded = Regex("""^(?:(\d{1,2})[-_.])?(0\d{1,2})\s+""").find(trimmed)
+        val matchZeroPadded = FILENAME_ZERO_PADDED_TRACK_NUM_REGEX.find(trimmed)
         if (matchZeroPadded != null) {
             val num = matchZeroPadded.groupValues[2].toIntOrNull()
             if (num != null && num in 1..999) return num
@@ -262,7 +268,7 @@ object QuerySanitizer {
         val deaccented = Normalizer.normalize(cleaned, Normalizer.Form.NFD)
             .replace(DIACRITICS_REGEX, "")
         return deaccented
-            .replace(Regex("""[^a-z0-9\s]"""), " ")
+            .replace(NON_ALPHANUM_SPACE_REGEX, " ")
             .replace(MULTI_SPACE_REGEX, " ")
             .trim()
     }
@@ -323,7 +329,7 @@ object QuerySanitizer {
 
     private fun extractArtistTokens(artist: String): List<String> {
         val withoutTopic = artist.replace(TOPIC_CHANNEL_SUFFIX_REGEX, "")
-        val withoutFeatParens = withoutTopic.replace(Regex("""[\(\[]\s*(feat\.?|ft\.?|featuring|with)\s+""", RegexOption.IGNORE_CASE), ", ")
+        val withoutFeatParens = withoutTopic.replace(FEAT_PARENS_PREFIX_REGEX, ", ")
             .replace(")", "")
             .replace("]", "")
         val masked = maskProtectedArtists(withoutFeatParens)
@@ -344,7 +350,7 @@ object QuerySanitizer {
     fun hasExplicitUnreleasedMarker(text: String): Boolean {
         if (text.isBlank()) return false
         return UNRELEASED_NOISE_TAGS_REGEX.containsMatchIn(text) ||
-            Regex("""(?i)(?:^|[\s\-–—_(.\[])(unreleased|leaked)(?:$|[\s\-–—_).\]]|\.(?:mp3|flac|m4a|ogg|wav|aac|opus|wma)$)""").containsMatchIn(text)
+            EXPLICIT_UNRELEASED_WORD_REGEX.containsMatchIn(text)
     }
 
     fun isTitleUnknownOrDirty(

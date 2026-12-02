@@ -244,6 +244,15 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private var controllerFuture: com.google.common.util.concurrent.ListenableFuture<MediaController>? = null
     private var isViewModelCleared = false
     private var progressTickerJob: Job? = null
+    private var hasRevalidatedFromMediaStore = false
+
+    fun revalidateLibraryOnStartup() {
+        if (hasRevalidatedFromMediaStore) return
+        hasRevalidatedFromMediaStore = true
+        libraryCoordinator.loadTracks(force = false) { loaded ->
+            onAfterLibraryReloaded(loaded)
+        }
+    }
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -281,6 +290,20 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
         override fun onTimelineChanged(timeline: Timeline, reason: Int) {
             queueCoordinator.updateQueueFromController()
+        }
+
+        override fun onPositionDiscontinuity(
+            oldPosition: Player.PositionInfo,
+            newPosition: Player.PositionInfo,
+            reason: Int
+        ) {
+            if (reason == Player.DISCONTINUITY_REASON_SEEK ||
+                reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT
+            ) {
+                val pos = newPosition.positionMs.coerceAtLeast(0L)
+                playCountThresholdTracker.onManualSeek(pos)
+                _currentPositionMs.value = pos
+            }
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -463,12 +486,15 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             _isPlaying.value = false
             stopProgressTicker()
         } else {
-            if (controller.playbackState == Player.STATE_IDLE && tracks.value.isNotEmpty()) {
+            if ((controller.playbackState == Player.STATE_IDLE || controller.mediaItemCount == 0) && tracks.value.isNotEmpty()) {
                 val trackToPlay = _currentTrack.value ?: tracks.value.first()
                 ensurePlaybackServiceForeground()
                 queueCoordinator.playTrack(trackToPlay)
-            } else {
+            } else if (controller.mediaItemCount > 0) {
                 ensurePlaybackServiceForeground()
+                if (controller.playbackState == Player.STATE_ENDED) {
+                    controller.seekToDefaultPosition(0)
+                }
                 controller.play()
                 _isPlaying.value = true
                 startProgressTicker()
@@ -484,6 +510,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         val app = getApplication<Application>()
         val serviceIntent = Intent(app, PlaybackService::class.java).apply {
             action = PlaybackService.ACTION_START_FOREGROUND
+            putExtra(PlaybackService.EXTRA_INTERNAL_TOKEN, PlaybackService.INTERNAL_FOREGROUND_TOKEN)
         }
         try {
             ContextCompat.startForegroundService(app, serviceIntent)
@@ -539,9 +566,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                             libraryCoordinator.recordTrackPlayed(track.id)
                         }
                     }
-                    lastFmCoordinator.checkAndTriggerScrobble(pos, effectiveDur)
+                    lastFmCoordinator.checkAndTriggerScrobble(pos, effectiveDur, controller.isPlaying)
                 }
-                delay(50L)
+                // Riduce i wake-up del Main Thread a 1 Hz quando la UI non è visibile (schermo spento/background)
+                val pollIntervalMs = if (_currentPositionMs.subscriptionCount.value > 0) 100L else 1000L
+                delay(pollIntervalMs)
             }
         }
     }
@@ -691,11 +720,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 if (unreleasedWithoutCover.isNotEmpty()) {
                     unreleasedWithoutCover.forEach { album ->
                         withTimeoutOrNull(3500L) {
-                            artistInfoRepository.getArtistInfoFlow(
+                            artistInfoRepository.getArtistInfo(
                                 artistName = album.artist,
                                 referenceTrackTitles = album.tracks.map { it.title },
                                 referenceAlbumTitles = listOf("Unreleased")
-                            ).firstOrNull { !it.photoUrl.isNullOrBlank() }
+                            )
                         }
                     }
                     libraryCoordinator.regroupAlbumsFromUnreleasedStore()
@@ -716,13 +745,13 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        withContext(Dispatchers.Main) {
-            try {
-                val imageLoader = coil.Coil.imageLoader(getApplication<Application>())
-                imageLoader.memoryCache?.clear()
+        try {
+            val imageLoader = coil.Coil.imageLoader(getApplication<Application>())
+            imageLoader.memoryCache?.clear()
+            withContext(Dispatchers.IO) {
                 imageLoader.diskCache?.clear()
-            } catch (_: Exception) {}
-        }
+            }
+        } catch (_: Exception) {}
 
         libraryCoordinator.reloadLibraryInternal(force = true) { loaded ->
             onAfterLibraryReloaded(loaded)

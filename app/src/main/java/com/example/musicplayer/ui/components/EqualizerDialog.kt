@@ -203,7 +203,7 @@ fun EqualizerDialog(
                                 value = eqState.bassBoostStrength.toFloat(),
                                 onValueChange = { EqualizerManager.setBassBoostStrength(it.toInt(), persist = false) },
                                 onValueChangeFinished = {
-                                    EqualizerManager.persistBassBoostStrength(eqState.bassBoostStrength)
+                                    EqualizerManager.persistBassBoostStrength()
                                 },
                                 valueRange = 0f..1000f,
                                 enabled = isEnabled,
@@ -243,7 +243,7 @@ fun EqualizerDialog(
                                 value = eqState.virtualizerStrength.toFloat(),
                                 onValueChange = { EqualizerManager.setVirtualizerStrength(it.toInt(), persist = false) },
                                 onValueChangeFinished = {
-                                    EqualizerManager.persistVirtualizerStrength(eqState.virtualizerStrength)
+                                    EqualizerManager.persistVirtualizerStrength()
                                 },
                                 valueRange = 0f..1000f,
                                 enabled = isEnabled,

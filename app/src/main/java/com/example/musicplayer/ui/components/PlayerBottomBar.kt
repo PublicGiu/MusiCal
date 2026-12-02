@@ -504,16 +504,15 @@ private fun TopEdgeProgressBar(
     showThumb: Boolean = true
 ) {
     val safeDuration = durationMs.coerceAtLeast(1L).toFloat()
+    val latestOnSeekTo by rememberUpdatedState(onSeekTo)
+    val latestOnSeekingChange by rememberUpdatedState(onSeekingChange)
+    val latestOnSeekFractionChange by rememberUpdatedState(onSeekFractionChange)
 
-    val interactionFraction by animateFloatAsState(
+    val interactionFractionState = animateFloatAsState(
         targetValue = if (isSeeking) 1f else 0f,
         animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing),
         label = "MiniPlayerInteractionFraction"
     )
-
-    val trackHeight = lerp(2.5.dp, 6.dp, interactionFraction)
-    val thumbRadius = lerp(4.dp, 8.5.dp, interactionFraction)
-    val haloRadius = lerp(8.dp, 18.dp, interactionFraction)
 
     val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
     val inactiveTrackColor = if (isDark) Color.White.copy(alpha = 0.22f) else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.14f)
@@ -530,10 +529,10 @@ private fun TopEdgeProgressBar(
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     down.consume()
-                    onSeekingChange(true)
+                    latestOnSeekingChange(true)
                     val width = size.width.toFloat().coerceAtLeast(1f)
                     var lastFrac = (down.position.x / width).coerceIn(0f, 1f)
-                    onSeekFractionChange(lastFrac)
+                    latestOnSeekFractionChange(lastFrac)
 
                     var pointerId = down.id
                     while (true) {
@@ -544,11 +543,11 @@ private fun TopEdgeProgressBar(
                         pointerId = change.id
                         change.consume()
                         lastFrac = (change.position.x / width).coerceIn(0f, 1f)
-                        onSeekFractionChange(lastFrac)
+                        latestOnSeekFractionChange(lastFrac)
                     }
 
-                    onSeekTo((lastFrac * safeDuration).toLong())
-                    onSeekingChange(false)
+                    latestOnSeekTo((lastFrac * safeDuration).toLong())
+                    latestOnSeekingChange(false)
                 }
             }
     } else {
@@ -564,6 +563,11 @@ private fun TopEdgeProgressBar(
                 .fillMaxWidth()
                 .height(16.dp)
         ) {
+            val interactionFraction = interactionFractionState.value
+            val trackHeight = lerp(2.5.dp, 6.dp, interactionFraction)
+            val thumbRadius = lerp(4.dp, 8.5.dp, interactionFraction)
+            val haloRadius = lerp(8.dp, 18.dp, interactionFraction)
+
             val progressFraction = if (isSeeking) {
                 seekFraction
             } else {

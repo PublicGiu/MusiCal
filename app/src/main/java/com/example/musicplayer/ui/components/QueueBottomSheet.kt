@@ -380,7 +380,7 @@ private fun ReorderableTrackList(
     modifier: Modifier = Modifier,
     onSwipeLeftItem: ((Int) -> Unit)? = null
 ) {
-    var localTracks by remember(tracks) { mutableStateOf(tracks) }
+    var localTracks by remember { mutableStateOf(tracks) }
     var initialDragIndex by remember { mutableStateOf<Int?>(null) }
     var draggingIndex by remember { mutableStateOf<Int?>(null) }
     var dragOffsetY by remember { mutableFloatStateOf(0f) }
@@ -391,13 +391,22 @@ private fun ReorderableTrackList(
         }
     }
 
+    val context = LocalContext.current
     val density = LocalDensity.current
     val itemHeightPx = with(density) { 62.dp.toPx() }
+    val itemKeys = remember(localTracks) {
+        val counts = HashMap<Long, Int>(localTracks.size)
+        List(localTracks.size) { idx ->
+            val id = localTracks[idx].id
+            val occ = counts.getOrDefault(id, 0)
+            counts[id] = occ + 1
+            "${id}_$occ"
+        }
+    }
 
     Column(modifier = modifier.fillMaxWidth()) {
         localTracks.forEachIndexed { index, track ->
-            val occurrenceIndex = localTracks.subList(0, index).count { it.id == track.id }
-            val itemKey = "${track.id}_$occurrenceIndex"
+            val itemKey = itemKeys[index]
             androidx.compose.runtime.key(itemKey) {
                 val currentIndex by androidx.compose.runtime.rememberUpdatedState(index)
                 val isBeingDragged = draggingIndex == index
@@ -442,11 +451,12 @@ private fun ReorderableTrackList(
                                 contentAlignment = Alignment.Center
                             ) {
                                 var isImageError by remember(track.id, track.albumArtUri) { mutableStateOf(false) }
-                                val context = LocalContext.current
                                 val imageRequest = remember(track.albumArtUri) {
                                     track.albumArtUri?.let { uri ->
                                         ImageRequest.Builder(context)
                                             .data(uri)
+                                            .size(160)
+                                            .precision(coil.size.Precision.INEXACT)
                                             .crossfade(true)
                                             .build()
                                     }

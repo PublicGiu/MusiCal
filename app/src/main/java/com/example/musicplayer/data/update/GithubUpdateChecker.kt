@@ -92,7 +92,8 @@ class GithubUpdateChecker(
                             val asset = assetsArray.getJSONObject(i)
                             val assetName = asset.optString("name", "")
                             if (assetName.endsWith(".apk", ignoreCase = true)) {
-                                apkDownloadUrl = asset.optString("browser_download_url").takeIf { it.isNotBlank() }
+                                apkDownloadUrl = asset.optString("browser_download_url")
+                                    .takeIf { it.startsWith("https://", ignoreCase = true) }
                                 break
                             }
                         }
@@ -114,6 +115,8 @@ class GithubUpdateChecker(
 
                     Result.success(updateInfo)
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Result.failure(e)
             }
@@ -149,6 +152,15 @@ class GithubUpdateChecker(
             val c = currentParts.getOrElse(i) { 0 }
             if (r > c) return true
             if (r < c) return false
+        }
+
+        // Gestione SemVer pre-release: a parità di X.Y.Z, una release stabile (senza '-') è più recente di una pre-release
+        val remotePre = cleanRemote.substringBefore("+").substringAfter("-", "")
+        val currentPre = cleanCurrent.substringBefore("+").substringAfter("-", "")
+        if (remotePre.isEmpty() && currentPre.isNotEmpty()) return true
+        if (remotePre.isNotEmpty() && currentPre.isEmpty()) return false
+        if (remotePre.isNotEmpty() && currentPre.isNotEmpty()) {
+            return remotePre.compareTo(currentPre, ignoreCase = true) > 0
         }
 
         return false

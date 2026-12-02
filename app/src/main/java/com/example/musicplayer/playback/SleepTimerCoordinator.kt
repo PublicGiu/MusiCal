@@ -91,7 +91,6 @@ class SleepTimerCoordinator(
         )
 
         sleepTimerJob = scope.launch(Dispatchers.Main) {
-            val initialTrackId = current.id
             while (isActive) {
                 val currTrack = getCurrentTrack()
                 val currentPos = getCurrentPositionMs()
@@ -99,8 +98,7 @@ class SleepTimerCoordinator(
                 val currentDur = if (liveDuration > 0L) liveDuration else (currTrack?.duration ?: 0L)
                 val rem = (currentDur - currentPos).coerceAtLeast(0L)
 
-                if (currTrack?.id != initialTrackId || (currentDur > 0L && currentPos >= currentDur - 300L)) {
-                    onPausePlayback()
+                if (currTrack == null) {
                     cancel()
                     break
                 }

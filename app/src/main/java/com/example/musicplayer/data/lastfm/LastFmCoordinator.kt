@@ -31,15 +31,13 @@ class LastFmCoordinator(
     private val lastFmClient = LastFmClient()
     private val syncManager = ScrobbleSyncManager(appContext, lastFmClient, lastFmSessionManager)
 
-    private val _isLastFmLoggedIn = MutableStateFlow(lastFmSessionManager.isLoggedIn())
+    private val _isLastFmLoggedIn = MutableStateFlow(false)
     val isLastFmLoggedIn: StateFlow<Boolean> = _isLastFmLoggedIn.asStateFlow()
 
     private val _lastFmUsername = MutableStateFlow(lastFmSessionManager.getUsername())
     val lastFmUsername: StateFlow<String?> = _lastFmUsername.asStateFlow()
 
-    private val _lastFmAvatarPath = MutableStateFlow(
-        lastFmSessionManager.getAvatarPath()?.takeIf { File(it).exists() }
-    )
+    private val _lastFmAvatarPath = MutableStateFlow<String?>(null)
     val lastFmAvatarPath: StateFlow<String?> = _lastFmAvatarPath.asStateFlow()
 
     private val _lastFmAuthLoading = MutableStateFlow(false)
@@ -51,19 +49,21 @@ class LastFmCoordinator(
     private val _lastFmStatusMessage = MutableStateFlow<String?>(null)
     val lastFmStatusMessage: StateFlow<String?> = _lastFmStatusMessage.asStateFlow()
 
-    private val _lastFmCustomApiKey = MutableStateFlow(lastFmSessionManager.getCustomApiKey() ?: "")
+    private val _lastFmCustomApiKey = MutableStateFlow("")
     val lastFmCustomApiKey: StateFlow<String> = _lastFmCustomApiKey.asStateFlow()
 
-    private val _lastFmCustomSharedSecret = MutableStateFlow(lastFmSessionManager.getCustomSharedSecret() ?: "")
+    private val _lastFmCustomSharedSecret = MutableStateFlow("")
     val lastFmCustomSharedSecret: StateFlow<String> = _lastFmCustomSharedSecret.asStateFlow()
 
     val pendingScrobblesCount: StateFlow<Int> = syncManager.pendingCountFlow
         .stateIn(scope, SharingStarted.WhileSubscribed(5000), 0)
 
-    // Tracciamento stato scrobble per il brano corrente
+    // Tracciamento stato scrobble per il brano corrente (basato sul tempo effettivamente ascoltato)
     private var currentTrackStartTimeSeconds: Long = 0L
     private var scrobbleSentForCurrentTrack: Boolean = false
     private var currentScrobbleTrackId: Long? = null
+    private var accumulatedListenedMs: Long = 0L
+    private var lastScrobblePositionMs: Long = -1L
 
     init {
         syncManager.startMonitoring()
@@ -71,6 +71,17 @@ class LastFmCoordinator(
             Log.d("LastFm", "Sincronizzati $syncedCount scrobble dalla cache offline")
         }
         scope.launch(Dispatchers.IO) {
+            // Inizializzazione KeyStore e verifica file avatar fuori dal Main Thread
+            lastFmSessionManager.syncCustomCredentialsToConfig()
+            val loggedIn = lastFmSessionManager.isLoggedIn()
+            val avatarPath = lastFmSessionManager.getAvatarPath()?.takeIf { File(it).exists() }
+            val customKey = lastFmSessionManager.getCustomApiKey() ?: ""
+            val customSecret = lastFmSessionManager.getCustomSharedSecret() ?: ""
+            _isLastFmLoggedIn.value = loggedIn
+            _lastFmAvatarPath.value = avatarPath
+            _lastFmCustomApiKey.value = customKey
+            _lastFmCustomSharedSecret.value = customSecret
+
             delay(3000L) // Differito di 3 secondi dall'avvio per non intasare il cold start
             if (_isLastFmLoggedIn.value) {
                 refreshUserAvatar()
@@ -123,10 +134,12 @@ class LastFmCoordinator(
         currentScrobbleTrackId = track.id
         currentTrackStartTimeSeconds = System.currentTimeMillis() / 1000
         scrobbleSentForCurrentTrack = false
+        accumulatedListenedMs = 0L
+        lastScrobblePositionMs = -1L
 
-        val sessionKey = lastFmSessionManager.getSessionKey()
-        if (!sessionKey.isNullOrBlank()) {
-            scope.launch(Dispatchers.IO) {
+        scope.launch(Dispatchers.IO) {
+            val sessionKey = lastFmSessionManager.getSessionKey()
+            if (!sessionKey.isNullOrBlank()) {
                 val result = lastFmClient.updateNowPlaying(track, sessionKey)
                 result.onSuccess {
                     Log.d("LastFm", "Now Playing inviato con successo: ${track.title} - ${track.artist}")
@@ -137,15 +150,29 @@ class LastFmCoordinator(
         }
     }
 
-    fun checkAndTriggerScrobble(positionMs: Long, durationMs: Long) {
+    fun checkAndTriggerScrobble(positionMs: Long, durationMs: Long, isPlaying: Boolean = true) {
         if (scrobbleSentForCurrentTrack || !_isLastFmLoggedIn.value) return
         val track = getCurrentTrack() ?: return
+        if (!isPlaying) {
+            lastScrobblePositionMs = positionMs.coerceAtLeast(0L)
+            return
+        }
 
         val trackDurMs = if (durationMs > 0L) durationMs else track.duration
         if (trackDurMs < 30_000L) return
 
+        val clampedPos = positionMs.coerceAtLeast(0L)
+        if (lastScrobblePositionMs >= 0L) {
+            val delta = clampedPos - lastScrobblePositionMs
+            // Accumula solo l'avanzamento continuo (ignora seek manuali o salti > 3s)
+            if (delta in 1L..3_000L) {
+                accumulatedListenedMs += delta
+            }
+        }
+        lastScrobblePositionMs = clampedPos
+
         val thresholdMs = minOf(trackDurMs / 2, 240_000L)
-        if (positionMs >= thresholdMs) {
+        if (accumulatedListenedMs >= thresholdMs) {
             scrobbleSentForCurrentTrack = true
             val startTime = currentTrackStartTimeSeconds
             scope.launch(Dispatchers.IO) {
@@ -169,6 +196,8 @@ class LastFmCoordinator(
     fun resetCurrentTrackScrobble() {
         currentScrobbleTrackId = null
         scrobbleSentForCurrentTrack = false
+        accumulatedListenedMs = 0L
+        lastScrobblePositionMs = -1L
     }
 
     fun isCurrentScrobbleTrack(trackId: Long): Boolean = currentScrobbleTrackId == trackId
@@ -176,23 +205,29 @@ class LastFmCoordinator(
     fun saveApiCredentials(apiKey: String, sharedSecret: String) {
         val cleanKey = apiKey.trim()
         val cleanSecret = sharedSecret.trim()
-        if (cleanKey.isBlank() && cleanSecret.isBlank()) {
-            lastFmSessionManager.clearCustomApiCredentials()
-            _lastFmCustomApiKey.value = ""
-            _lastFmCustomSharedSecret.value = ""
-        } else {
-            lastFmSessionManager.saveCustomApiCredentials(cleanKey, cleanSecret)
-            _lastFmCustomApiKey.value = cleanKey
-            _lastFmCustomSharedSecret.value = cleanSecret
-            if (_isLastFmLoggedIn.value && LastFmConfig.isConfigured) {
-                _lastFmStatusMessage.value = "Chiavi API salvate con successo"
-                refreshUserAvatar()
-                getCurrentTrack()?.let { current ->
-                    if (isPlayingProvider()) {
-                        handleTrackStarted(current)
-                    }
+        scope.launch(Dispatchers.IO) {
+            if (cleanKey.isBlank() && cleanSecret.isBlank()) {
+                lastFmSessionManager.clearCustomApiCredentials()
+                _lastFmCustomApiKey.value = ""
+                _lastFmCustomSharedSecret.value = ""
+            } else {
+                val saved = lastFmSessionManager.saveCustomApiCredentials(cleanKey, cleanSecret)
+                if (!saved) {
+                    _lastFmAuthError.value = "Impossibile salvare in sicurezza le chiavi API nel KeyStore"
+                    return@launch
                 }
-                syncOfflineScrobbles()
+                _lastFmCustomApiKey.value = cleanKey
+                _lastFmCustomSharedSecret.value = cleanSecret
+                if (_isLastFmLoggedIn.value && LastFmConfig.isConfigured) {
+                    _lastFmStatusMessage.value = "Chiavi API salvate con successo"
+                    refreshUserAvatar()
+                    getCurrentTrack()?.let { current ->
+                        if (isPlayingProvider()) {
+                            handleTrackStarted(current)
+                        }
+                    }
+                    syncOfflineScrobbles()
+                }
             }
         }
     }
@@ -203,23 +238,34 @@ class LastFmCoordinator(
         customApiKey: String? = null,
         customSharedSecret: String? = null
     ) {
-        if (!customApiKey.isNullOrBlank() && !customSharedSecret.isNullOrBlank()) {
-            saveApiCredentials(customApiKey, customSharedSecret)
-        }
-        if (!LastFmConfig.isConfigured) {
-            _lastFmAuthError.value = "Inserisci API Key e Shared Secret di Last.fm per continuare."
-            return
-        }
         if (username.isBlank() || password.isBlank()) {
             _lastFmAuthError.value = "Inserisci username e password"
             return
         }
-        scope.launch(Dispatchers.Main) {
+        scope.launch(Dispatchers.IO) {
+            if (!customApiKey.isNullOrBlank() && !customSharedSecret.isNullOrBlank()) {
+                val saved = lastFmSessionManager.saveCustomApiCredentials(customApiKey.trim(), customSharedSecret.trim())
+                if (!saved) {
+                    _lastFmAuthError.value = "Impossibile salvare in sicurezza le chiavi API nel KeyStore"
+                    return@launch
+                }
+                _lastFmCustomApiKey.value = customApiKey.trim()
+                _lastFmCustomSharedSecret.value = customSharedSecret.trim()
+            }
+            if (!LastFmConfig.isConfigured) {
+                _lastFmAuthError.value = "Inserisci API Key e Shared Secret di Last.fm per continuare."
+                return@launch
+            }
             _lastFmAuthLoading.value = true
             _lastFmAuthError.value = null
             val result = lastFmClient.getMobileSession(username, password)
             result.onSuccess { (user, sessionKey) ->
-                lastFmSessionManager.saveSession(user, sessionKey)
+                val saved = lastFmSessionManager.saveSession(user, sessionKey)
+                if (!saved) {
+                    _lastFmAuthLoading.value = false
+                    _lastFmAuthError.value = "Impossibile salvare la sessione Last.fm nel KeyStore"
+                    return@onSuccess
+                }
                 _isLastFmLoggedIn.value = true
                 _lastFmUsername.value = user
                 _lastFmAuthLoading.value = false
@@ -233,9 +279,7 @@ class LastFmCoordinator(
                 }
 
                 // Sincronizza eventuali scrobble offline accumulati in precedenza
-                scope.launch(Dispatchers.IO) {
-                    syncManager.syncPendingScrobbles()
-                }
+                syncManager.syncPendingScrobbles()
             }.onFailure { error ->
                 _lastFmAuthLoading.value = false
                 _lastFmAuthError.value = error.message ?: "Errore durante l'accesso a Last.fm"
@@ -244,12 +288,14 @@ class LastFmCoordinator(
     }
 
     fun logout() {
-        lastFmSessionManager.clearSession()
         _isLastFmLoggedIn.value = false
         _lastFmUsername.value = null
         _lastFmAvatarPath.value = null
         _lastFmAuthError.value = null
         _lastFmStatusMessage.value = "Disconnesso da Last.fm"
+        scope.launch(Dispatchers.IO) {
+            lastFmSessionManager.clearSession()
+        }
     }
 
     fun syncOfflineScrobbles() {

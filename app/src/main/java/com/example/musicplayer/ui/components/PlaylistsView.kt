@@ -367,8 +367,8 @@ fun PlaylistItem(
                 color = MaterialTheme.colorScheme.primaryContainer
             ) {
                 if (playlist.isFavorites) {
-                    Image(
-                        painter = painterResource(R.drawable.cover_favorites),
+                    AsyncImage(
+                        model = R.drawable.cover_favorites,
                         contentDescription = stringResource(R.string.cover_content_desc, playlist.name),
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
@@ -492,8 +492,8 @@ fun PlaylistGridItem(
                     color = MaterialTheme.colorScheme.primaryContainer
                 ) {
                     if (playlist.isFavorites) {
-                        Image(
-                            painter = painterResource(R.drawable.cover_favorites),
+                        AsyncImage(
+                            model = R.drawable.cover_favorites,
                             contentDescription = stringResource(R.string.cover_content_desc, displayName),
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize()
@@ -826,8 +826,8 @@ fun PlaylistDetailView(
                 color = MaterialTheme.colorScheme.primaryContainer
             ) {
                 if (playlist.isFavorites) {
-                    Image(
-                        painter = painterResource(R.drawable.cover_favorites),
+                    AsyncImage(
+                        model = R.drawable.cover_favorites,
                         contentDescription = stringResource(R.string.playlist_favorites_title),
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
@@ -1370,8 +1370,8 @@ fun AddToPlaylistDialog(
                                             shape = RoundedCornerShape(6.dp),
                                             color = MaterialTheme.colorScheme.primaryContainer
                                         ) {
-                                            Image(
-                                                painter = painterResource(R.drawable.cover_favorites),
+                                            AsyncImage(
+                                                model = R.drawable.cover_favorites,
                                                 contentDescription = null,
                                                 contentScale = ContentScale.Crop,
                                                 modifier = Modifier.fillMaxSize()

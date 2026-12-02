@@ -1,9 +1,31 @@
 <?xml version="1.0" encoding="utf-8"?>
 <data-extraction-rules>
     <cloud-backup>
+        <!-- Credenziali cifrate con AndroidKeyStore legate al dispositivo -->
         <exclude domain="sharedpref" path="lastfm_prefs.xml" />
+        <!-- Archivi indicizzati tramite MediaStore._ID locali al singolo dispositivo -->
+        <exclude domain="sharedpref" path="tagged_covers_prefs.xml" />
+        <exclude domain="sharedpref" path="unreleased_tracks_prefs.xml" />
+        <exclude domain="file" path="library_cache.json" />
+        <exclude domain="file" path="playlists.json" />
+        <exclude domain="file" path="track_stats.json" />
+        <exclude domain="file" path="tagged_covers" />
+        <exclude domain="file" path="lyrics" />
+        <exclude domain="file" path="lastfm_avatar.img" />
+        <exclude domain="database" path="music_player_scrobbles.db" />
     </cloud-backup>
     <device-transfer>
+        <!-- Credenziali cifrate con AndroidKeyStore legate al dispositivo -->
         <exclude domain="sharedpref" path="lastfm_prefs.xml" />
+        <!-- Archivi indicizzati tramite MediaStore._ID locali al singolo dispositivo -->
+        <exclude domain="sharedpref" path="tagged_covers_prefs.xml" />
+        <exclude domain="sharedpref" path="unreleased_tracks_prefs.xml" />
+        <exclude domain="file" path="library_cache.json" />
+        <exclude domain="file" path="playlists.json" />
+        <exclude domain="file" path="track_stats.json" />
+        <exclude domain="file" path="tagged_covers" />
+        <exclude domain="file" path="lyrics" />
+        <exclude domain="file" path="lastfm_avatar.img" />
+        <exclude domain="database" path="music_player_scrobbles.db" />
     </device-transfer>
 </data-extraction-rules>

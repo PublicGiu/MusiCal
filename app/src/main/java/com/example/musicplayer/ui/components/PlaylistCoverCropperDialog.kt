@@ -160,8 +160,8 @@ fun CoverZoomDialog(
                     .graphicsLayer { alpha = 0.28f }
             ) {
                 if (isFavorites) {
-                    Image(
-                        painter = painterResource(R.drawable.cover_favorites),
+                    AsyncImage(
+                        model = R.drawable.cover_favorites,
                         contentDescription = null,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
@@ -263,8 +263,8 @@ fun CoverZoomDialog(
                         contentAlignment = Alignment.Center
                     ) {
                         if (isFavorites) {
-                            Image(
-                                painter = painterResource(R.drawable.cover_favorites),
+                            AsyncImage(
+                                model = R.drawable.cover_favorites,
                                 contentDescription = title,
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize()

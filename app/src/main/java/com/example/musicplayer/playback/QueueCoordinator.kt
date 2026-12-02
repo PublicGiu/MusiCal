@@ -99,13 +99,13 @@ class QueueCoordinator(
     fun updateQueueFromController() {
         val controller = getMediaController() ?: return
         val count = controller.mediaItemCount
-        val queueItems = mutableListOf<AudioTrack>()
-        val allTracks = getTracks()
+        val queueItems = ArrayList<AudioTrack>(count)
+        val tracksById = getTracks().associateBy { it.id }
 
         for (i in 0 until count) {
             val item = controller.getMediaItemAt(i)
             val trackId = item.mediaId.toLongOrNull()
-            val track = allTracks.find { it.id == trackId } ?: AudioTrack(
+            val track = trackId?.let { tracksById[it] } ?: AudioTrack(
                 id = trackId ?: i.toLong(),
                 title = item.mediaMetadata.title?.toString() ?: "Sconosciuto",
                 artist = item.mediaMetadata.artist?.toString() ?: "Artista sconosciuto",
@@ -954,12 +954,22 @@ class QueueCoordinator(
             if (_repeatMode.value == Player.REPEAT_MODE_ONE && previousTrackId != null && previousTrackId != current.id) {
                 rebuildAutoplayForCurrentMode()
             } else if (isSteppingBack && controller != null) {
-                val autoStartExo = (newIndex + 1 + _userQueue.value.size).coerceAtMost(controller.mediaItemCount)
+                val userCount = _userQueue.value.size
+                if (userCount > 0 && prevIndex >= 0) {
+                    val oldUserStart = prevIndex + 1
+                    val oldUserEnd = (oldUserStart + userCount).coerceAtMost(controller.mediaItemCount)
+                    val targetUserStart = (newIndex + 1).coerceAtMost(controller.mediaItemCount)
+                    if (oldUserStart < oldUserEnd && oldUserStart > targetUserStart) {
+                        controller.moveMediaItems(oldUserStart, oldUserEnd, targetUserStart)
+                    }
+                }
+                val tracksById = allTracks.associateBy { it.id }
+                val autoStartExo = (newIndex + 1 + userCount).coerceAtMost(controller.mediaItemCount)
                 val rebuiltAutoplay = mutableListOf<AudioTrack>()
                 for (i in autoStartExo until controller.mediaItemCount) {
                     val mItem = controller.getMediaItemAt(i)
                     val tId = mItem.mediaId.toLongOrNull()
-                    val resolved = allTracks.find { it.id == tId } ?: AudioTrack(
+                    val resolved = tId?.let { tracksById[it] } ?: AudioTrack(
                         id = tId ?: i.toLong(),
                         title = mItem.mediaMetadata.title?.toString() ?: "Sconosciuto",
                         artist = mItem.mediaMetadata.artist?.toString() ?: "Artista sconosciuto",
@@ -1116,12 +1126,32 @@ class QueueCoordinator(
     }
 
     fun removeDeletedTracksFromQueue(deletedIds: Set<Long>) {
-        if (getCurrentTrack()?.id in deletedIds) {
-            playNext()
-        }
-        val currentQueue = _queue.value
-        if (currentQueue.any { it.id in deletedIds }) {
-            _queue.value = currentQueue.filter { it.id !in deletedIds }
+        if (deletedIds.isEmpty()) return
+
+        activeContextTracks = activeContextTracks.filterNot { it.id in deletedIds }
+        _userQueue.value = _userQueue.value.filterNot { it.id in deletedIds }
+        _autoplayQueue.value = _autoplayQueue.value.filterNot { it.id in deletedIds }
+
+        val controller = getMediaController()
+        if (controller != null) {
+            for (i in controller.mediaItemCount - 1 downTo 0) {
+                val itemId = controller.getMediaItemAt(i).mediaId.toLongOrNull()
+                if (itemId != null && itemId in deletedIds) {
+                    controller.removeMediaItem(i)
+                }
+            }
+            if (controller.mediaItemCount == 0) {
+                clearQueue()
+                return
+            }
+            lastKnownQueueIndex = controller.currentMediaItemIndex
+            updateQueueFromController()
+            replenishAutoplayIfNeeded()
+        } else {
+            val currentQueue = _queue.value
+            if (currentQueue.any { it.id in deletedIds }) {
+                _queue.value = currentQueue.filter { it.id !in deletedIds }
+            }
         }
     }
 }

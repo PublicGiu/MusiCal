@@ -23,6 +23,7 @@ class LyricsRepository(private val context: Context) {
 
     private val timeTagRegex = Regex("""\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?]""")
     private val headerTagRegex = Regex("""^\[[a-zA-Z_-]+:.*]$""")
+    private val offsetHeaderRegex = Regex("""^\[offset:\s*([+-]?\d+)\s*]$""", RegexOption.IGNORE_CASE)
 
     /**
      * Carica i testi salvati localmente per una data traccia.
@@ -47,9 +48,19 @@ class LyricsRepository(private val context: Context) {
         val lines = mutableListOf<LyricLine>()
         var foundTimestamp = false
 
+        var headerOffsetMs = 0L
+
         raw.lines().forEach { line ->
             val trimmed = line.trim()
-            if (trimmed.isBlank() || headerTagRegex.matches(trimmed) ||
+            if (trimmed.isBlank()) return@forEach
+
+            val offsetMatch = offsetHeaderRegex.matchEntire(trimmed)
+            if (offsetMatch != null) {
+                headerOffsetMs = offsetMatch.groupValues[1].toLongOrNull() ?: 0L
+                return@forEach
+            }
+
+            if (headerTagRegex.matches(trimmed) ||
                 trimmed.equals("(strumentale)", ignoreCase = true) ||
                 trimmed.equals("(instrumental)", ignoreCase = true) ||
                 trimmed.equals("[instrumental]", ignoreCase = true) ||
@@ -77,7 +88,8 @@ class LyricsRepository(private val context: Context) {
                                 3 -> millisPart.toLongOrNull() ?: 0L
                                 else -> 0L
                             }
-                            leadingTimestamps.add((minutes * 60 * 1000) + (seconds * 1000) + millis)
+                            val adjustedTs = ((minutes * 60 * 1000) + (seconds * 1000) + millis + headerOffsetMs).coerceAtLeast(0L)
+                            leadingTimestamps.add(adjustedTs)
                             expectedStartIndex = m.range.last + 1
                         } else {
                             break
@@ -99,7 +111,7 @@ class LyricsRepository(private val context: Context) {
                             3 -> millisPart.toLongOrNull() ?: 0L
                             else -> 0L
                         }
-                        val totalTimeMs = (minutes * 60 * 1000) + (seconds * 1000) + millis
+                        val totalTimeMs = ((minutes * 60 * 1000) + (seconds * 1000) + millis + headerOffsetMs).coerceAtLeast(0L)
                         lines.add(LyricLine(totalTimeMs, textContent))
                     }
                 }
@@ -160,12 +172,11 @@ class LyricsRepository(private val context: Context) {
         }
 
         val lrcFile = File(context.filesDir, "lyrics/$trackId.lrc")
-        try {
-            lrcFile.parentFile?.mkdirs()
-            lrcFile.writeText(sb.toString())
-        } catch (_: Exception) {
-            return null
+        val atomicFile = androidx.core.util.AtomicFile(lrcFile)
+        val written = synchronized(this) {
+            atomicFile.writeBytesSafely(lrcFile, sb.toString().toByteArray(Charsets.UTF_8), "LyricsRepository")
         }
+        if (!written) return null
 
         return current.copy(
             lines = adjustedLines,

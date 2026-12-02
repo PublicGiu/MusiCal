@@ -22,42 +22,55 @@ import java.util.concurrent.Executors
  * ed estrazione diretta di frame ID3/FLAC tramite MediaMetadataRetriever.
  */
 @OptIn(UnstableApi::class)
-class Media3BitmapLoader(private val context: Context) : BitmapLoader {
+class Media3BitmapLoader(context: Context) : BitmapLoader {
 
+    private val appContext = context.applicationContext ?: context
     private val executor = Executors.newSingleThreadExecutor()
+
+    fun close() {
+        executor.shutdownNow()
+    }
 
     override fun supportsMimeType(mimeType: String): Boolean = true
 
     override fun decodeBitmap(data: ByteArray): ListenableFuture<Bitmap> {
         val future = SettableFuture.create<Bitmap>()
-        executor.execute {
-            try {
-                val bitmap = decodeSampledBitmapFromBytes(data)
-                if (bitmap != null) {
-                    future.set(bitmap)
-                } else {
-                    future.setException(IllegalArgumentException("Impossibile decodificare bitmap da byte array"))
+        try {
+            executor.execute {
+                try {
+                    val bitmap = decodeSampledBitmapFromBytes(data)
+                    if (bitmap != null) {
+                        future.set(bitmap)
+                    } else {
+                        future.setException(IllegalArgumentException("Impossibile decodificare bitmap da byte array"))
+                    }
+                } catch (e: Exception) {
+                    future.setException(e)
                 }
-            } catch (e: Exception) {
-                future.setException(e)
             }
+        } catch (e: Exception) {
+            future.setException(e)
         }
         return future
     }
 
     override fun loadBitmap(uri: Uri): ListenableFuture<Bitmap> {
         val future = SettableFuture.create<Bitmap>()
-        executor.execute {
-            try {
-                val bitmap = loadBitmapFromUri(context, uri)
-                if (bitmap != null) {
-                    future.set(bitmap)
-                } else {
-                    future.setException(IllegalArgumentException("Nessuna copertina trovata per $uri"))
+        try {
+            executor.execute {
+                try {
+                    val bitmap = loadBitmapFromUri(appContext, uri)
+                    if (bitmap != null) {
+                        future.set(bitmap)
+                    } else {
+                        future.setException(IllegalArgumentException("Nessuna copertina trovata per $uri"))
+                    }
+                } catch (e: Exception) {
+                    future.setException(e)
                 }
-            } catch (e: Exception) {
-                future.setException(e)
             }
+        } catch (e: Exception) {
+            future.setException(e)
         }
         return future
     }

@@ -40,24 +40,35 @@ class StorageWriteManager(private val context: Context) {
         metadata: EnrichedMetadata,
         options: EnricherOptions
     ): File? = withContext(Dispatchers.IO) {
+        var tempFile: File? = null
         try {
-            val extension = track.displayName.substringAfterLast('.', "mp3")
-            val tempFile = File(context.cacheDir, "tag_${track.id}_${System.currentTimeMillis()}.$extension")
+            val rawExt = track.displayName.substringAfterLast('.', "mp3")
+                .filter { it.isLetterOrDigit() }
+            val extension = rawExt.ifBlank { "mp3" }
+            val file = File(context.cacheDir, "tag_${track.id}_${System.currentTimeMillis()}.$extension")
+            tempFile = file
 
             context.contentResolver.openInputStream(track.uri)?.use { input ->
-                FileOutputStream(tempFile).use { output ->
-                    input.copyTo(output)
+                FileOutputStream(file).use { output ->
+                    input.copyTo(output, bufferSize = 64 * 1024)
                 }
-            } ?: return@withContext null
+            } ?: run {
+                file.delete()
+                return@withContext null
+            }
 
-            val success = AudioTagWriter.writeTags(tempFile, metadata, options)
+            val success = AudioTagWriter.writeTags(file, metadata, options)
             if (success) {
-                tempFile
+                file
             } else {
-                tempFile.delete()
+                file.delete()
                 null
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            tempFile?.delete()
+            throw e
         } catch (e: Exception) {
+            tempFile?.delete()
             e.printStackTrace()
             null
         }
@@ -93,7 +104,8 @@ class StorageWriteManager(private val context: Context) {
     suspend fun commitTrackWrite(
         track: AudioTrack,
         preparedFile: File,
-        metadata: EnrichedMetadata
+        metadata: EnrichedMetadata,
+        includeLyrics: Boolean = true
     ): Boolean = withContext(Dispatchers.IO) {
         try {
             // 0. Estrazione / persistenza della copertina nello store locale prima che preparedFile venga rimosso
@@ -106,25 +118,32 @@ class StorageWriteManager(private val context: Context) {
             // 1. Scrittura fisica sullo stream del MediaStore
             context.contentResolver.openOutputStream(track.uri, "rwt")?.use { output ->
                 FileInputStream(preparedFile).use { input ->
-                    input.copyTo(output)
+                    input.copyTo(output, bufferSize = 64 * 1024)
                 }
                 output.flush()
             } ?: return@withContext false
 
-            // 2. Salvataggio locale del file .lrc sincronizzato nella memoria privata dell'app
-            if (!metadata.syncedLyrics.isNullOrBlank()) {
-                saveLyricsLocally(track.id, metadata.syncedLyrics)
-            } else if (metadata.isInstrumental) {
-                saveLyricsLocally(track.id, "[instrumental:true]\n")
+            // 2. Salvataggio locale del file .lrc sincronizzato nella memoria privata dell'app (solo se richiesto)
+            if (includeLyrics) {
+                if (!metadata.syncedLyrics.isNullOrBlank()) {
+                    saveLyricsLocally(track.id, metadata.syncedLyrics)
+                } else if (metadata.isInstrumental) {
+                    saveLyricsLocally(track.id, "[instrumental:true]\n")
+                }
             }
 
             // 3. Notifica e attesa completamento scansione MediaScannerConnection PRIMA di contentResolver.update,
             // così che ModernMediaScanner di Android 16 rilevi il file modificato ed estragga la copertina APIC/FLAC
             // per il nuovo album_id prima che le colonne vengano allineate via ContentResolver.
             try {
-                val externalDir = android.os.Environment.getExternalStorageDirectory()
+                val storageManager = context.getSystemService(android.os.storage.StorageManager::class.java)
+                val volumeRoot = try {
+                    storageManager?.getStorageVolume(track.uri)?.directory
+                } catch (_: Exception) {
+                    null
+                } ?: android.os.Environment.getExternalStorageDirectory()
                 val physicalFile = if (track.relativePath.isNotBlank() && track.displayName.isNotBlank()) {
-                    File(File(externalDir, track.relativePath), track.displayName)
+                    File(File(volumeRoot, track.relativePath), track.displayName)
                 } else null
 
                 if (physicalFile != null && physicalFile.exists()) {
@@ -146,6 +165,8 @@ class StorageWriteManager(private val context: Context) {
                         }
                     }
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (_: Exception) {}
 
             // 4. Aggiornamento esplicito delle colonne nel database MediaStore
@@ -170,6 +191,8 @@ class StorageWriteManager(private val context: Context) {
             }
 
             true
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             e.printStackTrace()
             false
@@ -180,17 +203,16 @@ class StorageWriteManager(private val context: Context) {
 
     /**
      * Estrae la copertina preesistente di un album leggendo i frame embedded dei brani o l'URI di copertina corrente.
-     * Utile come fallback quando si uniforma un album senza che sia stata trovata una nuova copertina online,
-     * evitando che il cambio di album_id in MediaStore lasci l'album privo di copertina.
+     * Eseguito sempre su Dispatchers.IO per evitare blocchi sul Main Thread.
      */
-    fun extractExistingAlbumCoverBytes(album: Album): ByteArray? {
+    suspend fun extractExistingAlbumCoverBytes(album: Album): ByteArray? = withContext(Dispatchers.IO) {
         for (track in album.tracks) {
             val retriever = MediaMetadataRetriever()
             try {
                 retriever.setDataSource(context, track.uri)
                 val embedded = retriever.embeddedPicture
                 if (embedded != null && embedded.isNotEmpty()) {
-                    return embedded
+                    return@withContext embedded
                 }
             } catch (_: Exception) {
             } finally {
@@ -199,8 +221,8 @@ class StorageWriteManager(private val context: Context) {
                 } catch (_: Exception) {}
             }
         }
-        val artUri = album.albumArtUri ?: return null
-        return try {
+        val artUri = album.albumArtUri ?: return@withContext null
+        try {
             context.contentResolver.openInputStream(artUri)?.use { input ->
                 val bytes = input.readBytes()
                 bytes.takeIf { it.isNotEmpty() }
@@ -208,6 +230,18 @@ class StorageWriteManager(private val context: Context) {
         } catch (_: Exception) {
             null
         }
+    }
+
+    /**
+     * Rimuove eventuali file temporanei `tag_*` rimasti orfani in cacheDir (es. dopo kill processo).
+     */
+    fun cleanupStaleTempFiles(maxAgeMs: Long = 60 * 60 * 1000L) {
+        try {
+            val cutoff = System.currentTimeMillis() - maxAgeMs
+            context.cacheDir.listFiles { file ->
+                file.isFile && file.name.startsWith("tag_") && file.lastModified() < cutoff
+            }?.forEach { it.delete() }
+        } catch (_: Exception) {}
     }
 
     /**
@@ -264,6 +298,7 @@ fun loadResizedJpegBytesFromUri(context: Context, uri: Uri, maxDimension: Int = 
         context.contentResolver.openInputStream(uri)?.use { stream ->
             BitmapFactory.decodeStream(stream, null, boundsOptions)
         }
+        if (boundsOptions.outWidth <= 0 || boundsOptions.outHeight <= 0) return null
 
         var inSampleSize = 1
         if (boundsOptions.outWidth > maxDimension || boundsOptions.outHeight > maxDimension) {
@@ -280,26 +315,29 @@ fun loadResizedJpegBytesFromUri(context: Context, uri: Uri, maxDimension: Int = 
 
         context.contentResolver.openInputStream(uri)?.use { stream ->
             val original = BitmapFactory.decodeStream(stream, null, decodeOptions) ?: return null
-            val rotated = when (orientation) {
-                ExifInterface.ORIENTATION_ROTATE_90 -> {
-                    val m = android.graphics.Matrix().apply { postRotate(90f) }
-                    Bitmap.createBitmap(original, 0, 0, original.width, original.height, m, true).also {
-                        if (it != original) original.recycle()
+            val matrix = android.graphics.Matrix().apply {
+                when (orientation) {
+                    ExifInterface.ORIENTATION_ROTATE_90 -> postRotate(90f)
+                    ExifInterface.ORIENTATION_ROTATE_180 -> postRotate(180f)
+                    ExifInterface.ORIENTATION_ROTATE_270 -> postRotate(270f)
+                    ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> postScale(-1f, 1f)
+                    ExifInterface.ORIENTATION_FLIP_VERTICAL -> postScale(1f, -1f)
+                    ExifInterface.ORIENTATION_TRANSPOSE -> {
+                        postRotate(90f)
+                        postScale(-1f, 1f)
+                    }
+                    ExifInterface.ORIENTATION_TRANSVERSE -> {
+                        postRotate(270f)
+                        postScale(-1f, 1f)
                     }
                 }
-                ExifInterface.ORIENTATION_ROTATE_180 -> {
-                    val m = android.graphics.Matrix().apply { postRotate(180f) }
-                    Bitmap.createBitmap(original, 0, 0, original.width, original.height, m, true).also {
-                        if (it != original) original.recycle()
-                    }
+            }
+            val rotated = if (!matrix.isIdentity) {
+                Bitmap.createBitmap(original, 0, 0, original.width, original.height, matrix, true).also {
+                    if (it != original) original.recycle()
                 }
-                ExifInterface.ORIENTATION_ROTATE_270 -> {
-                    val m = android.graphics.Matrix().apply { postRotate(270f) }
-                    Bitmap.createBitmap(original, 0, 0, original.width, original.height, m, true).also {
-                        if (it != original) original.recycle()
-                    }
-                }
-                else -> original
+            } else {
+                original
             }
 
             val width = rotated.width

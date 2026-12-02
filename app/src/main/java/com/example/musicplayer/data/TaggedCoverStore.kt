@@ -72,10 +72,15 @@ object TaggedCoverStore {
             synchronized(this) {
                 if (!targetFile.exists() || targetFile.length() != coverBytes.size.toLong()) {
                     val tempFile = File(coversDir, "${fileName}.tmp")
-                    tempFile.writeBytes(coverBytes)
-                    if (!tempFile.renameTo(targetFile)) {
-                        tempFile.copyTo(targetFile, overwrite = true)
+                    try {
+                        tempFile.writeBytes(coverBytes)
+                        if (!tempFile.renameTo(targetFile)) {
+                            tempFile.copyTo(targetFile, overwrite = true)
+                            tempFile.delete()
+                        }
+                    } catch (e: Exception) {
                         tempFile.delete()
+                        throw e
                     }
                 }
 
@@ -100,14 +105,7 @@ object TaggedCoverStore {
     fun getCoverUri(context: Context, trackId: Long): Uri? {
         if (trackId <= 0L) return null
         ensureInitialized(context)
-        val cached = trackCoverUriCache[trackId] ?: return null
-        val path = cached.path ?: return null
-        return if (File(path).exists()) {
-            cached
-        } else {
-            trackCoverUriCache.remove(trackId)
-            null
-        }
+        return trackCoverUriCache[trackId]
     }
 
     /**

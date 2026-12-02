@@ -70,8 +70,6 @@ object EqualizerManager {
         release()
         currentAudioSessionId = audioSessionId
 
-        broadcastSessionOpen(appContext, audioSessionId)
-
         try {
             val eq = Equalizer(EFFECT_PRIORITY, audioSessionId)
             equalizer = eq
@@ -169,34 +167,12 @@ object EqualizerManager {
             applyEffectiveBands()
         } catch (e: Exception) {
             Log.e(TAG, "Impossibile inizializzare l'equalizzatore: ${e.message}")
+            release()
             _state.value = EqualizerState(isAvailable = false)
         }
     }
 
-    private fun broadcastSessionOpen(context: Context, sessionId: Int) {
-        try {
-            val intent = Intent(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION).apply {
-                putExtra(AudioEffect.EXTRA_AUDIO_SESSION, sessionId)
-                putExtra(AudioEffect.EXTRA_PACKAGE_NAME, context.packageName)
-                putExtra(AudioEffect.EXTRA_CONTENT_TYPE, AudioEffect.CONTENT_TYPE_MUSIC)
-            }
-            context.sendBroadcast(intent)
-        } catch (e: Exception) {
-            Log.w(TAG, "Impossibile trasmettere ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION: ${e.message}")
-        }
-    }
-
-    private fun broadcastSessionClose(context: Context, sessionId: Int) {
-        try {
-            val intent = Intent(AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION).apply {
-                putExtra(AudioEffect.EXTRA_AUDIO_SESSION, sessionId)
-                putExtra(AudioEffect.EXTRA_PACKAGE_NAME, context.packageName)
-            }
-            context.sendBroadcast(intent)
-        } catch (e: Exception) {
-            Log.w(TAG, "Impossibile trasmettere ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION: ${e.message}")
-        }
-    }
+    private var lastAppliedEffectiveLevels: ShortArray = ShortArray(0)
 
     /**
      * Applica i livelli audio effettivi all'hardware:
@@ -238,15 +214,28 @@ object EqualizerManager {
         }
         val lowMidOffsetMb = (bassBoostOffsetMb * 0.45f).toInt()
 
-        _state.value.bands.forEach { band ->
+        val bands = _state.value.bands
+        if (lastAppliedEffectiveLevels.size != bands.size) {
+            lastAppliedEffectiveLevels = ShortArray(bands.size) { Short.MIN_VALUE }
+        }
+
+        bands.forEach { band ->
             val extraBoost = when (band.bandIndex) {
                 0 -> bassBoostOffsetMb
                 1 -> lowMidOffsetMb
                 else -> 0
             }
             val effectiveLevel = (band.levelMb + extraBoost).coerceIn(minLevel, maxLevel).toShort()
+            if (band.bandIndex in lastAppliedEffectiveLevels.indices &&
+                lastAppliedEffectiveLevels[band.bandIndex] == effectiveLevel
+            ) {
+                return@forEach
+            }
             try {
                 eq.setBandLevel(band.bandIndex.toShort(), effectiveLevel)
+                if (band.bandIndex in lastAppliedEffectiveLevels.indices) {
+                    lastAppliedEffectiveLevels[band.bandIndex] = effectiveLevel
+                }
             } catch (e: Exception) {
                 Log.w(TAG, "Errore applicazione banda ${band.bandIndex} ($effectiveLevel): ${e.message}")
             }
@@ -335,7 +324,7 @@ object EqualizerManager {
     }
 
     @Synchronized
-    fun persistBassBoostStrength(strength: Int) {
+    fun persistBassBoostStrength(strength: Int = _state.value.bassBoostStrength) {
         appPreferences?.setBassBoostStrength(strength.coerceIn(0, 1000))
     }
 
@@ -360,7 +349,7 @@ object EqualizerManager {
     }
 
     @Synchronized
-    fun persistVirtualizerStrength(strength: Int) {
+    fun persistVirtualizerStrength(strength: Int = _state.value.virtualizerStrength) {
         appPreferences?.setVirtualizerStrength(strength.coerceIn(0, 1000))
     }
 
@@ -397,12 +386,8 @@ object EqualizerManager {
 
     @Synchronized
     fun release() {
-        val ctx = applicationContext
-        val sid = currentAudioSessionId
-        if (ctx != null && sid != 0) {
-            broadcastSessionClose(ctx, sid)
-        }
         currentAudioSessionId = 0
+        lastAppliedEffectiveLevels = ShortArray(0)
 
         try {
             equalizer?.release()
@@ -418,5 +403,9 @@ object EqualizerManager {
             virtualizer?.release()
         } catch (_: Exception) {}
         virtualizer = null
+
+        if (_state.value.isAvailable) {
+            _state.value = _state.value.copy(isAvailable = false)
+        }
     }
 }

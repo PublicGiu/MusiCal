@@ -508,4 +508,10 @@
     <string name="crop_cover_reset">Center</string>
     <string name="crop_cover_apply">Apply</string>
     <string name="zoom_cover_hint">Pinch or double-tap to zoom</string>
+
+    <!-- Home Screen Widget (Jetpack Glance) -->
+    <string name="widget_name">MusiCal Player</string>
+    <string name="widget_description">Control music playback directly from your home screen</string>
+    <string name="widget_empty_title">No song playing</string>
+    <string name="widget_empty_subtitle">Tap to open MusiCal</string>
 </resources>

@@ -246,6 +246,17 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private var progressTickerJob: Job? = null
     private var hasRevalidatedFromMediaStore = false
 
+    private val _openFullScreenPlayerTrigger = MutableStateFlow(false)
+    val openFullScreenPlayerTrigger: StateFlow<Boolean> = _openFullScreenPlayerTrigger.asStateFlow()
+
+    fun requestOpenFullScreenPlayer() {
+        _openFullScreenPlayerTrigger.value = true
+    }
+
+    fun consumeOpenFullScreenPlayerRequest() {
+        _openFullScreenPlayerTrigger.value = false
+    }
+
     fun revalidateLibraryOnStartup() {
         if (hasRevalidatedFromMediaStore) return
         hasRevalidatedFromMediaStore = true
@@ -329,6 +340,16 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         initMediaController()
         libraryCoordinator.loadInitialCachedLibrary {
             queueCoordinator.restoreLastPlaybackStateIfPossible()
+            val restoredTrack = _currentTrack.value
+            if (restoredTrack != null) {
+                viewModelScope.launch(Dispatchers.IO) {
+                    com.example.musicplayer.widget.WidgetStateStore.syncFromTrack(
+                        context = getApplication(),
+                        track = restoredTrack,
+                        isPlaying = _isPlaying.value
+                    )
+                }
+            }
         }
         libraryCoordinator.loadPlaylists()
         libraryCoordinator.loadStats()

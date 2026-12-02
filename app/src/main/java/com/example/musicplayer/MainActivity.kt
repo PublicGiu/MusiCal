@@ -1,5 +1,6 @@
 package com.example.musicplayer
 
+import android.content.Intent
 import android.content.res.Configuration
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -22,6 +23,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         // Abilita la visualizzazione edge-to-edge nativa di Android 16
         enableEdgeToEdge()
+        handleWidgetLaunchIntent(intent)
 
         setContent {
             val appLanguage by viewModel.appLanguage.collectAsStateWithLifecycle()
@@ -39,7 +41,24 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleWidgetLaunchIntent(intent)
+    }
+
+    private fun handleWidgetLaunchIntent(launchIntent: Intent?) {
+        if (launchIntent?.getBooleanExtra(EXTRA_OPEN_FULL_PLAYER, false) == true) {
+            launchIntent.removeExtra(EXTRA_OPEN_FULL_PLAYER)
+            viewModel.requestOpenFullScreenPlayer()
+        }
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+    }
+
+    companion object {
+        const val EXTRA_OPEN_FULL_PLAYER = "com.example.musicplayer.extra.OPEN_FULL_PLAYER"
     }
 }

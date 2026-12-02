@@ -508,4 +508,10 @@
     <string name="crop_cover_reset">Centra</string>
     <string name="crop_cover_apply">Applica</string>
     <string name="zoom_cover_hint">Pizzica o tocca due volte per ingrandire</string>
+
+    <!-- Widget Home Screen (Jetpack Glance) -->
+    <string name="widget_name">MusiCal Player</string>
+    <string name="widget_description">Controlla la riproduzione musicale direttamente dalla schermata home</string>
+    <string name="widget_empty_title">Nessun brano in riproduzione</string>
+    <string name="widget_empty_subtitle">Tocca per aprire MusiCal</string>
 </resources>

@@ -207,6 +207,14 @@ fun MainScreen(
     val currentQueueIndex by viewModel.currentQueueIndex.collectAsStateWithLifecycle()
     var showQueueSheet by remember { mutableStateOf(false) }
     var showFullScreenPlayer by remember { mutableStateOf(false) }
+    val openFullScreenPlayerTrigger by viewModel.openFullScreenPlayerTrigger.collectAsStateWithLifecycle()
+
+    LaunchedEffect(openFullScreenPlayerTrigger, currentTrack) {
+        if (openFullScreenPlayerTrigger && currentTrack != null) {
+            showFullScreenPlayer = true
+            viewModel.consumeOpenFullScreenPlayerRequest()
+        }
+    }
 
     // Dialog e visualizzazioni dedicate
     var showEqualizerDialog by remember { mutableStateOf(false) }

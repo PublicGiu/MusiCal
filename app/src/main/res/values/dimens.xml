@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <dimen name="music_widget_min_width">250dp</dimen>
+    <dimen name="music_widget_min_height">56dp</dimen>
+    <dimen name="music_widget_min_resize_width">180dp</dimen>
+    <dimen name="music_widget_min_resize_height">56dp</dimen>
+    <dimen name="music_widget_max_resize_width">560dp</dimen>
+    <dimen name="music_widget_max_resize_height">360dp</dimen>
+</resources>

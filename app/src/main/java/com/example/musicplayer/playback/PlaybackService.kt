@@ -11,6 +11,8 @@ import android.os.Process
 import androidx.annotation.OptIn
 import androidx.core.app.NotificationCompat
 import androidx.media3.common.ForwardingPlayer
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.util.UnstableApi
@@ -21,6 +23,15 @@ import androidx.media3.session.MediaSessionService
 import androidx.media3.session.SessionCommands
 import com.example.musicplayer.MainActivity
 import com.example.musicplayer.R
+import com.example.musicplayer.data.AppPreferences
+import com.example.musicplayer.data.LibraryCacheRepository
+import com.example.musicplayer.widget.WidgetStateStore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Servizio di riproduzione in background basato su AndroidX Media3 MediaSessionService
@@ -34,6 +45,7 @@ class PlaybackService : MediaSessionService() {
     private var mediaSession: MediaSession? = null
     private var bitmapLoader: Media3BitmapLoader? = null
     private var isForegroundActive = false
+    private val widgetScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     @OptIn(UnstableApi::class)
     override fun onCreate() {
@@ -84,6 +96,22 @@ class PlaybackService : MediaSessionService() {
                 if (audioSessionId != androidx.media3.common.C.AUDIO_SESSION_ID_UNSET && audioSessionId != 0) {
                     EqualizerManager.init(this@PlaybackService, audioSessionId)
                 }
+            }
+
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                syncWidgetFromPlayer(exoPlayer)
+            }
+
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                syncWidgetFromPlayer(exoPlayer)
+            }
+
+            override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
+                syncWidgetFromPlayer(exoPlayer)
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                syncWidgetFromPlayer(exoPlayer)
             }
         })
 
@@ -220,17 +248,133 @@ class PlaybackService : MediaSessionService() {
     @OptIn(UnstableApi::class)
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val result = super.onStartCommand(intent, flags, startId)
-        if (intent?.action == ACTION_START_FOREGROUND) {
-            val token = intent.getStringExtra(EXTRA_INTERNAL_TOKEN)
-            if (token == INTERNAL_FOREGROUND_TOKEN) {
-                // Chiamata idempotente obbligatoria per rispettare sempre il contratto startForegroundService()
-                // su Android 16 anche dopo pausa/ripresa in cui Media3 ha rimosso lo stato foreground.
-                promoteToForegroundWithFallbackNotification()
-            } else if (player?.playWhenReady != true) {
-                stopSelfResult(startId)
+        val action = intent?.action
+        val token = intent?.getStringExtra(EXTRA_INTERNAL_TOKEN)
+        when (action) {
+            ACTION_START_FOREGROUND -> {
+                if (token == INTERNAL_FOREGROUND_TOKEN) {
+                    // Chiamata idempotente obbligatoria per rispettare sempre il contratto startForegroundService()
+                    // su Android 16 anche dopo pausa/ripresa in cui Media3 ha rimosso lo stato foreground.
+                    promoteToForegroundWithFallbackNotification()
+                } else if (player?.playWhenReady != true) {
+                    stopSelfResult(startId)
+                }
+            }
+            ACTION_WIDGET_PLAY_PAUSE,
+            ACTION_WIDGET_NEXT,
+            ACTION_WIDGET_PREVIOUS -> {
+                if (token == INTERNAL_FOREGROUND_TOKEN) {
+                    promoteToForegroundWithFallbackNotification()
+                    handleWidgetAction(action)
+                } else if (player?.playWhenReady != true) {
+                    stopSelfResult(startId)
+                }
             }
         }
         return result
+    }
+
+    private fun handleWidgetAction(action: String) {
+        val exo = player ?: return
+        when (action) {
+            ACTION_WIDGET_PLAY_PAUSE -> {
+                if (exo.mediaItemCount == 0) {
+                    startPlaybackFromCachedLibrary(exo)
+                } else if (exo.isPlaying) {
+                    exo.pause()
+                } else {
+                    if (exo.playbackState == Player.STATE_ENDED) {
+                        exo.seekToDefaultPosition(0)
+                    }
+                    exo.play()
+                }
+            }
+            ACTION_WIDGET_NEXT -> {
+                if (exo.mediaItemCount == 0) {
+                    startPlaybackFromCachedLibrary(exo)
+                } else if (exo.hasNextMediaItem()) {
+                    exo.seekToNextMediaItem()
+                    exo.play()
+                }
+            }
+            ACTION_WIDGET_PREVIOUS -> {
+                if (exo.mediaItemCount == 0) {
+                    startPlaybackFromCachedLibrary(exo)
+                } else if (exo.currentPosition > 3_000L) {
+                    exo.seekTo(0L)
+                } else if (exo.hasPreviousMediaItem()) {
+                    exo.seekToPreviousMediaItem()
+                    exo.play()
+                } else {
+                    exo.seekTo(0L)
+                }
+            }
+        }
+    }
+
+    private fun startPlaybackFromCachedLibrary(exo: ExoPlayer) {
+        widgetScope.launch {
+            val prefs = AppPreferences(applicationContext)
+            val cached = LibraryCacheRepository(applicationContext).loadCache(
+                expectedSourceMode = prefs.getAudioSourceMode(),
+                expectedCustomFolders = prefs.getCustomFolders()
+            )
+            val tracks = cached?.first.orEmpty()
+            if (tracks.isEmpty()) {
+                withContext(Dispatchers.Main) {
+                    val launchIntent = Intent(this@PlaybackService, MainActivity::class.java).apply {
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    }
+                    startActivity(launchIntent)
+                }
+                return@launch
+            }
+            val savedId = prefs.getLastPlayedTrackId()
+            val startIdx = tracks.indexOfFirst { it.id == savedId }.takeIf { it >= 0 } ?: 0
+            val savedPos = if (tracks[startIdx].id == savedId) prefs.getLastPlaybackPositionMs().coerceAtLeast(0L) else 0L
+            val items = tracks.map { track ->
+                val metaBuilder = MediaMetadata.Builder()
+                    .setTitle(track.title)
+                    .setArtist(track.artist)
+                    .setAlbumTitle(track.album)
+                track.albumArtUri?.let { metaBuilder.setArtworkUri(it) }
+                MediaItem.Builder()
+                    .setMediaId(track.id.toString())
+                    .setUri(track.uri)
+                    .setMediaMetadata(metaBuilder.build())
+                    .build()
+            }
+            withContext(Dispatchers.Main) {
+                if (player === exo && exo.mediaItemCount == 0) {
+                    exo.setMediaItems(items, startIdx, savedPos)
+                    exo.prepare()
+                    exo.play()
+                }
+            }
+        }
+    }
+
+    private fun syncWidgetFromPlayer(exo: ExoPlayer) {
+        val currentItem = exo.currentMediaItem ?: return
+        val trackId = currentItem.mediaId.toLongOrNull() ?: -1L
+        val meta = currentItem.mediaMetadata
+        val title = meta.title?.toString()?.takeIf { it.isNotBlank() } ?: return
+        val artist = meta.artist?.toString().orEmpty()
+        val album = meta.albumTitle?.toString().orEmpty()
+        val artUri = meta.artworkUri
+        val playing = exo.isPlaying
+
+        widgetScope.launch {
+            WidgetStateStore.syncAndRefreshWidgets(
+                context = applicationContext,
+                trackId = trackId,
+                title = title,
+                artist = artist,
+                album = album,
+                albumArtUri = artUri,
+                isPlaying = playing
+            )
+        }
     }
 
     @OptIn(UnstableApi::class)
@@ -302,6 +446,7 @@ class PlaybackService : MediaSessionService() {
 
     override fun onDestroy() {
         isForegroundActive = false
+        widgetScope.cancel()
         EqualizerManager.release()
         bitmapLoader?.close()
         bitmapLoader = null
@@ -316,6 +461,9 @@ class PlaybackService : MediaSessionService() {
 
     companion object {
         const val ACTION_START_FOREGROUND = "com.example.musicplayer.action.START_FOREGROUND"
+        const val ACTION_WIDGET_PLAY_PAUSE = "com.example.musicplayer.action.WIDGET_PLAY_PAUSE"
+        const val ACTION_WIDGET_NEXT = "com.example.musicplayer.action.WIDGET_NEXT"
+        const val ACTION_WIDGET_PREVIOUS = "com.example.musicplayer.action.WIDGET_PREVIOUS"
         const val EXTRA_INTERNAL_TOKEN = "com.example.musicplayer.extra.INTERNAL_TOKEN"
         internal val INTERNAL_FOREGROUND_TOKEN: String = java.util.UUID.randomUUID().toString()
         const val CHANNEL_ID = "musical_playback_channel"

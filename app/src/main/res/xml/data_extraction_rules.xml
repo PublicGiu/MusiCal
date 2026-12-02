@@ -6,6 +6,7 @@
         <!-- Archivi indicizzati tramite MediaStore._ID locali al singolo dispositivo -->
         <exclude domain="sharedpref" path="tagged_covers_prefs.xml" />
         <exclude domain="sharedpref" path="unreleased_tracks_prefs.xml" />
+        <exclude domain="sharedpref" path="musical_widget_state.xml" />
         <exclude domain="file" path="library_cache.json" />
         <exclude domain="file" path="playlists.json" />
         <exclude domain="file" path="track_stats.json" />
@@ -20,6 +21,7 @@
         <!-- Archivi indicizzati tramite MediaStore._ID locali al singolo dispositivo -->
         <exclude domain="sharedpref" path="tagged_covers_prefs.xml" />
         <exclude domain="sharedpref" path="unreleased_tracks_prefs.xml" />
+        <exclude domain="sharedpref" path="musical_widget_state.xml" />
         <exclude domain="file" path="library_cache.json" />
         <exclude domain="file" path="playlists.json" />
         <exclude domain="file" path="track_stats.json" />

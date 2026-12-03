@@ -1,11 +1,11 @@
 # 🎵 MusiCal — Lettore Musicale Nativo per Android 16
 
-![Versione](https://img.shields.io/badge/versione-0.3.1-8B5CF6)
+![Versione](https://img.shields.io/badge/versione-0.3.2-8B5CF6)
 ![Android](https://img.shields.io/badge/Android-16%20(API%2036)-7C3AED)
 ![Kotlin](https://img.shields.io/badge/Kotlin-2.1.0-A855F7)
 ![Jetpack Compose](https://img.shields.io/badge/UI-Jetpack%20Compose%20%2B%20Material%203-C084FC)
 ![Media3](https://img.shields.io/badge/Audio-AndroidX%20Media3%20(ExoPlayer)-6D28D9)
-![Test](https://img.shields.io/badge/test-407%20passed-success)
+![Test](https://img.shields.io/badge/test-420%20passed-success)
 
 **MusiCal** è un lettore musicale locale veloce, curato e privo di pubblicità o tracciamento, sviluppato nativamente per **Android 16 (API 36)** in **Kotlin** e **Jetpack Compose**.
 

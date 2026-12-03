@@ -8,24 +8,32 @@ import com.example.musicplayer.data.tagger.sanitizer.QuerySanitizer
 import java.util.concurrent.ConcurrentHashMap
 
 private val EXCLUDED_PATH_SUBSTRINGS = listOf(
-    "com.whatsapp",
-    "org.telegram",
     "org.thoughtcrime.securesms",
     "com.viber",
     "com.discord",
     "com.instagram",
     "com.facebook.orca",
+    "com.facebook.katana",
+    "com.snapchat",
+    "com.zhiliaoapp.musically",
+    "com.ss.android.ugc",
+    "com.lemon.lvoverseas",
+    "com.camerasideas.instashot",
+    "net.zedge.android",
     "com.skype",
     "com.tencent.mm",
     "micromsg",
     "truecaller",
     "cubeacr",
     "boldbeast",
-    "whatsapp audio",
     "whatsapp voice",
-    "telegram audio",
+    "whatsapp video",
+    "whatsapp animated",
+    "whatsapp stickers",
+    "whatsapp/.statuses",
+    "whatsapp/media/.statuses",
     "telegram voice",
-    "telegram documents",
+    "telegram video",
     "voice record",
     "voicerecord",
     "voice_record",
@@ -61,9 +69,14 @@ private val EXCLUDED_PATH_SUBSTRINGS = listOf(
     "screenrecord",
     "screen_record",
     "screen-record",
+    "screen recorder",
+    "xrecorder",
+    "azrecorder",
+    "mobizen",
     "miui/ringtone",
     "samsung/ringtone",
     "/.trashed",
+    "/.statuses",
     "/.cache",
     "/cache/",
     "/temp/",
@@ -79,13 +92,14 @@ private val EXCLUDED_ROOT_PREFIXES = listOf(
 )
 
 private val EXCLUDED_EXACT_SEGMENTS_EVERYWHERE = setOf(
-    "whatsapp",
-    "telegram",
     "recordings",
     "registrazioni",
     "registrazione",
     "recorder",
     "registratore",
+    "voicerecorder",
+    "soundrecorder",
+    "screenrecorder",
     "ringtones",
     "suonerie",
     "notifications",
@@ -99,9 +113,33 @@ private val EXCLUDED_EXACT_SEGMENTS_EVERYWHERE = setOf(
     "audiolibri",
     "chiamate",
     "voicememos",
+    "statuses",
+    "tiktok",
+    "snapchat",
+    "capcut",
+    "inshot",
+    "youcut",
+    "kinemaster",
+    "zedge",
+    "audiko",
+    "mobcup",
+    "soundboard",
     "cache",
     "temp",
     "tmp"
+)
+
+private val MESSAGING_MEDIA_INDICATORS = listOf(
+    "com.whatsapp",
+    "whatsapp audio",
+    "org.telegram",
+    "telegram audio",
+    "telegram documents"
+)
+
+private val MESSAGING_EXACT_SEGMENTS = setOf(
+    "whatsapp",
+    "telegram"
 )
 
 private val EXCLUDED_CHAT_SEGMENTS_OUTSIDE_MUSIC = setOf(
@@ -115,6 +153,7 @@ private val EXCLUDED_CHAT_SEGMENTS_OUTSIDE_MUSIC = setOf(
 )
 
 private val RECORDING_EXCLUDED_EXTENSIONS = setOf(".amr", ".3gp", ".3ga", ".awb", ".qcp", ".spx")
+private val MUSIC_SAFE_MESSAGING_EXTENSIONS = listOf(".mp3", ".flac", ".m4a", ".wav", ".aac", ".ogg")
 
 private val RECORDING_ROOT_SEGMENT_REGEX = Regex(
     """^(?:music/)?(?:sounds|record|calls|voice|memo|audio\s*notes?)(?:/|$)""",
@@ -126,6 +165,24 @@ private val SYNTHETIC_VOICE_NOTE_PREFIXES = listOf(
     "ptt_",
     "aud-",
     "aud_",
+    "vid-",
+    "vid_",
+    "doc-",
+    "doc_",
+    "stk-",
+    "stk_",
+    "msg_",
+    "msg-",
+    "tts_",
+    "tts-",
+    "lv_0_",
+    "screen-20",
+    "screen_20",
+    "pxl_20",
+    "rpreplay_",
+    "snaptik_",
+    "ssstik_",
+    "tikmate_",
     "audio_",
     "rec_",
     "rec-",
@@ -154,15 +211,16 @@ private val SYNTHETIC_VOICE_NOTE_PREFIXES = listOf(
     "call@",
     "chiamata_",
     "chiamata-",
-    "chiamata ",
     "audiorecord",
     "soundrecord",
     "dictaphone",
     "dittafono"
 )
 
+// Richiede obbligatoriamente un numero dopo parole potenzialmente musicali ("Voce", "Voice", "Audio", "Call", "Memo")
+// per non escludere canzoni reali come "Madame - Voce" o "LSD - Audio".
 private val NUMBERED_RECORDING_NAME_REGEX = Regex(
-    """^(?:(?:voice|voce|rec|record|recording|registrazione(?:\s+vocale)?|memo(?:\s+vocale)?|nota\s+vocale|audio|call|chiamata)(?:[\s_#-]*\d+(?:[\s_#-].*)?)?|(?:standard|interview|intervista|clip|sound)[\s_#-]+\d+|rec\d{6,})$""",
+    """^(?:(?:voice|voce|rec|record|recording|registrazione|memo|audio|call|chiamata|standard|interview|intervista|clip|sound)[\s_#-]+\d+(?:[\s_#-].*)?|(?:registrazione\s+vocale|memo\s+vocale|nota\s+vocale|nuova\s+registrazione|new\s+recording|voice\s+recording|audio\s+recording)(?:[\s_#-]*\d+(?:[\s_#-].*)?)?|(?:voice|voce|rec|record|recording|audio|call)\d{2,})$""",
     RegexOption.IGNORE_CASE
 )
 
@@ -172,7 +230,12 @@ private val UI_SFX_NAME_REGEX = Regex(
 )
 
 private val TIMESTAMP_RECORDING_NAME_REGEX = Regex(
-    """^(?:@(?:rec|call)?[\s_-]*)?\d{4}[-_.]?\d{2}[-_.]?\d{2}(?:[\s_@.-]+\d{2}[-_.]?\d{2}(?:[-_.]?\d{2})?)?(?:[\s_-]*\d*)?$""",
+    """^(?:@(?:rec|call)?[\s_-]*)?(?:\d{4}[-_.]?\d{2}[-_.]?\d{2}|\d{2}[-_.]\d{2}[-_.]\d{4})(?:[\s_@.-]+\d{2}[-_.]?\d{2}(?:[-_.]?\d{2})?)?(?:[\s_-]*\d*)?$""",
+    RegexOption.IGNORE_CASE
+)
+
+private val PURE_EPOCH_OR_UUID_NAME_REGEX = Regex(
+    """^(?:\d{10,17}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$""",
     RegexOption.IGNORE_CASE
 )
 
@@ -181,7 +244,14 @@ private val DAY_TIME_RECORDING_NAME_REGEX = Regex(
     RegexOption.IGNORE_CASE
 )
 
-private val WHATSAPP_WA_ID_REGEX = Regex("""^(?:ptt|aud|wa)[_-]?\d{4,}""", RegexOption.IGNORE_CASE)
+private val WHATSAPP_WA_ID_REGEX = Regex(
+    """(?:^(?:ptt|aud|vid|doc|stk|vn|wa)[_-]?\d{4,}|[-_]wa\d{4,})""",
+    RegexOption.IGNORE_CASE
+)
+
+private val LONG_NON_MUSIC_SPEECH_REGEX = Regex(
+    """(?i)\b(lezione|lecture|seminario|conferenza|riunione|meeting|intervista|interview|registrazione|recording|voice\s*memo|nota\s*vocale|podcast|audiobook|audiolibro)\b"""
+)
 
 private val RECORDER_METADATA_NAMES = setOf(
     "voice recorder",
@@ -201,8 +271,6 @@ private val RECORDER_METADATA_NAMES = setOf(
     "memo vocali",
     "recordings",
     "registrazioni",
-    "whatsapp audio",
-    "telegram audio",
     "ringtones",
     "notifications",
     "alarms",
@@ -230,6 +298,20 @@ private fun isExcludedIntelligentPath(lowerPath: String): Boolean {
     return false
 }
 
+private fun isMessagingMediaPath(lowerPath: String): Boolean {
+    if (lowerPath.isEmpty()) return false
+    if (MESSAGING_MEDIA_INDICATORS.any { lowerPath.contains(it) }) return true
+    val segments = lowerPath.trimStart('/').split('/').filter { it.isNotBlank() }
+    return segments.any { it in MESSAGING_EXACT_SEGMENTS }
+}
+
+private fun isNonMusicAndroidAppMediaPath(lowerPath: String): Boolean {
+    val cleanPath = lowerPath.trimStart('/')
+    if (!cleanPath.startsWith("android/media/")) return false
+    // Telegram e WhatsApp sono valutati separatamente tramite isMessagingMediaPath
+    return !isMessagingMediaPath(cleanPath)
+}
+
 private fun stripAudioExtension(fileName: String): String {
     val dotIdx = fileName.lastIndexOf('.')
     return if (dotIdx > 0) fileName.substring(0, dotIdx) else fileName
@@ -242,6 +324,7 @@ private fun matchesRecordingNamePattern(baseName: String, title: String): Boolea
         SYNTHETIC_VOICE_NOTE_PREFIXES.any { lower.startsWith(it) } ||
             NUMBERED_RECORDING_NAME_REGEX.matches(lower) ||
             TIMESTAMP_RECORDING_NAME_REGEX.matches(lower) ||
+            PURE_EPOCH_OR_UUID_NAME_REGEX.matches(lower) ||
             DAY_TIME_RECORDING_NAME_REGEX.matches(lower) ||
             WHATSAPP_WA_ID_REGEX.containsMatchIn(lower)
     }
@@ -253,9 +336,26 @@ private fun hasRecorderPlaceholderMetadata(artist: String, album: String): Boole
     return normArtist in RECORDER_METADATA_NAMES || normAlbum in RECORDER_METADATA_NAMES
 }
 
+private fun hasValidMusicArtist(artist: String): Boolean {
+    val cleanArtist = artist.trim()
+    if (cleanArtist.isBlank()) return false
+    if (QuerySanitizer.isArtistUnknownOrDirty(cleanArtist)) return false
+    return cleanArtist.lowercase(java.util.Locale.ROOT) !in RECORDER_METADATA_NAMES
+}
+
+private fun hasSongArtistDashTitleStructure(baseName: String, title: String): Boolean {
+    val fromFile = QuerySanitizer.extractFallbackArtistAndTitle(baseName)
+    if (fromFile != null && hasValidMusicArtist(fromFile.first) && fromFile.second.length >= 2) {
+        return true
+    }
+    val fromTitle = QuerySanitizer.extractFallbackArtistAndTitle(title)
+    return fromTitle != null && hasValidMusicArtist(fromTitle.first) && fromTitle.second.length >= 2
+}
+
 /**
  * Valuta se un brano audio rientra nei criteri di musica autentica per la Scansione Intelligente,
- * escludendo note vocali WhatsApp/Telegram, registrazioni audio, chiamate, suoni di sistema e flag MediaStore.
+ * escludendo note vocali WhatsApp/Telegram, clip social/app, registrazioni audio, chiamate e suoni di sistema,
+ * ma preservando i brani musicali reali scaricati da Telegram/Download, senza tag o di lunga durata (>20 min).
  */
 fun isIntelligentMusicTrack(
     relativePath: String,
@@ -276,12 +376,12 @@ fun isIntelligentMusicTrack(
     val lowerName = displayName.trim().lowercase(java.util.Locale.ROOT)
     val lowerBaseName = stripAudioExtension(lowerName)
 
-    // 1. Esclusione file o cartelle nascoste
+    // 1. Esclusione file o cartelle nascoste (es. .Statuses, .trashed)
     if (lowerName.startsWith(".") || lowerPath.contains("/.")) {
         return false
     }
 
-    // 2. Esclusione formati esclusivi di memo/registrazioni
+    // 2. Esclusione formati esclusivi di memo/registrazioni telefoniche
     if (RECORDING_EXCLUDED_EXTENSIONS.any { lowerName.endsWith(it) }) {
         return false
     }
@@ -291,69 +391,95 @@ fun isIntelligentMusicTrack(
         return false
     }
 
-    val hasAuthenticMetadata = hasAuthenticMusicMetadata(artist, album) &&
-        !hasRecorderPlaceholderMetadata(artist, album)
-
-    // 3.5 Esclusione micro-file (< 16 KB, es. click UI/suoni di sistema) privi di metadati musicali autentici
-    if (fileSizeBytes in 1 until 16_384L && !hasAuthenticMetadata) {
-        return false
-    }
-
     // 4. Metadati espliciti di app registratore / messaggistica
     if (hasRecorderPlaceholderMetadata(artist, album)) {
         return false
     }
 
+    val hasAuthenticMetadata = hasAuthenticMusicMetadata(artist, album)
+    val hasValidArtist = hasValidMusicArtist(artist)
+    val hasArtistDashTitle = hasSongArtistDashTitleStructure(lowerBaseName, title)
+    val hasStrongSongIdentity = hasAuthenticMetadata || hasValidArtist || hasArtistDashTitle
+
+    // 4.5 Esclusione micro-file (< 24 KB, es. click UI/suoni di sistema) privi di metadati completi
+    if (fileSizeBytes in 1 until 24_576L && !hasAuthenticMetadata) {
+        return false
+    }
+
+    // 4.6 Cartelle Android/media/<pkg> di app social/video/suonerie: ammesse solo con metadati completi d'album
+    if (isNonMusicAndroidAppMediaPath(lowerPath) && !hasAuthenticMetadata) {
+        return false
+    }
+
     val cleanLowerPath = lowerPath.trimStart('/')
     val isInsideMusicFolder = cleanLowerPath.startsWith("music/")
+    val matchesRecordingName = matchesRecordingNamePattern(lowerBaseName, title)
 
-    // 5. Cartelle OEM di registrazione (Sounds/, Record/, Calls/) a radice o prive di metadati musicali autentici
+    // 5. Gestione selettiva cartelle Telegram / WhatsApp Audio:
+    // blocca sempre note vocali (.opus, PTT-, AUD-...-WA..., audio_...), ma preserva i veri brani musicali scaricati!
+    if (isMessagingMediaPath(lowerPath)) {
+        if (lowerName.endsWith(".opus")) return false
+        if (MUSIC_SAFE_MESSAGING_EXTENSIONS.none { lowerName.endsWith(it) }) return false
+        if (matchesRecordingName) return false
+        if (durationMs < 30_000L) return false
+        return hasStrongSongIdentity
+    }
+
+    // 6. Cartelle OEM di registrazione (Sounds/, Record/, Calls/) a radice o prive di metadati musicali autentici
     if (RECORDING_ROOT_SEGMENT_REGEX.containsMatchIn(cleanLowerPath)) {
         if (!isInsideMusicFolder || !hasAuthenticMetadata) {
             return false
         }
     }
 
-    // 6. Pattern nome file / titolo tipici di registratori, note vocali o timestamp puri
-    val matchesRecordingName = matchesRecordingNamePattern(lowerBaseName, title)
+    // 7. Pattern nome file / titolo tipici di registratori, note vocali, UUID o timestamp puri
     if (matchesRecordingName) {
-        // Dentro Music/ ammettiamo solo brani con metadati musicali autentici completi (artista + album validi)
         if (!isInsideMusicFolder || !hasAuthenticMetadata) {
             return false
         }
     }
 
-    // 6.5 Effetti sonori di sistema / suonerie brevi prive di metadati
+    // 7.5 Effetti sonori di sistema / suonerie brevi prive di metadati
     val matchesUiSfx = UI_SFX_NAME_REGEX.matches(lowerBaseName.trim()) || UI_SFX_NAME_REGEX.matches(title.trim())
-    if (matchesUiSfx && durationMs < 45_000L && !hasAuthenticMetadata) {
+    if (matchesUiSfx && durationMs < 60_000L && !hasAuthenticMetadata) {
         return false
     }
 
-    // 6.6 Clip vocali .opus / .ogg brevi (< 45s) fuori da Music/ prive di metadati e di formato "Artista - Titolo"
-    if (!isInsideMusicFolder &&
-        (lowerName.endsWith(".opus") || lowerName.endsWith(".ogg")) &&
-        durationMs < 45_000L &&
-        !hasAuthenticMetadata &&
-        !lowerBaseName.contains(" - ")
-    ) {
+    // 7.6 File .opus fuori da Music/ privi di identità musicale sono quasi sempre note vocali (anche > 45s)
+    if (!isInsideMusicFolder && lowerName.endsWith(".opus") && !hasStrongSongIdentity) {
+        return false
+    }
+    if (!isInsideMusicFolder && lowerName.endsWith(".ogg") && durationMs < 45_000L && !hasStrongSongIdentity) {
         return false
     }
 
-    // 7. Fast-path sicuro per file nella cartella canonica "music/" che hanno superato i controlli precedenti
+    val hasSpeechRecordingWords = LONG_NON_MUSIC_SPEECH_REGEX.containsMatchIn(lowerBaseName) ||
+        LONG_NON_MUSIC_SPEECH_REGEX.containsMatchIn(title)
+
+    // 8. Regole per la cartella canonica "Music/": preserva anche mix/live/suite > 20 minuti,
+    // escludendo solo registrazioni parlate esplicite prive di metadati o clip < 15s anonime.
     if (isInsideMusicFolder) {
-        if (durationMs < 15_000L && !hasAuthenticMetadata) return false
-        if (durationMs > 1_200_000L && !hasAuthenticMetadata) return false
+        if (durationMs < 15_000L && !hasStrongSongIdentity) return false
+        if (durationMs > 1_200_000L && hasSpeechRecordingWords && !hasAuthenticMetadata) return false
         return true
     }
 
-    // 8. Soglia minima di durata: 15 secondi (15.000 ms)
-    if (durationMs < 15_000L && !hasAuthenticMetadata) {
-        return false
+    // 9. Fuori da Music/ (es. Download/):
+    // - Clip completamente anonime sotto i 30s vengono escluse (jingle, meme, notifiche scaricate);
+    //   con artista o struttura "Artista - Titolo" la soglia resta 15s (e 0s con metadati d'album completi).
+    if (!hasAuthenticMetadata) {
+        val minDurationOutsideMusic = if (hasStrongSongIdentity) 15_000L else 30_000L
+        if (durationMs < minDurationOutsideMusic) {
+            return false
+        }
     }
 
-    // 9. Soglia massima di durata: 20 minuti (1.200.000 ms)
+    // 10. Tracce lunghe (> 20 min) fuori da Music/: preserva live/mix/suite se hanno un artista valido
+    // o formato "Artista - Titolo" (senza parole chiave di lezioni/riunioni); esclude registrazioni anonime > 20 min.
     if (durationMs > 1_200_000L && !hasAuthenticMetadata) {
-        return false
+        if (!hasStrongSongIdentity || hasSpeechRecordingWords || durationMs > 7_200_000L) {
+            return false
+        }
     }
 
     return true
@@ -443,10 +569,14 @@ fun loadAudioFiles(
             sel to null
         }
         AudioSourceMode.INTELLIGENT -> {
-            val sel = "${MediaStore.Audio.Media.IS_MUSIC} != 0 OR " +
-                    "${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ? OR " +
-                    "${MediaStore.Audio.Media.RELATIVE_PATH} = ?"
-            sel to arrayOf("Music/%", "Music/")
+            // Non filtriamo su IS_MUSIC != 0 fuori da Music/, perché su Android 16 diversi file musicali
+            // scaricati (es. .m4a, .flac, .mp3 senza tag in Download/ o Telegram/) hanno IS_MUSIC = 0;
+            // escludiamo invece a monte i flag di sistema certi e demandiamo la selezione fine a isIntelligentMusicTrack.
+            val sel = "COALESCE(${MediaStore.Audio.Media.IS_RINGTONE}, 0) = 0 AND " +
+                "COALESCE(${MediaStore.Audio.Media.IS_NOTIFICATION}, 0) = 0 AND " +
+                "COALESCE(${MediaStore.Audio.Media.IS_ALARM}, 0) = 0 AND " +
+                "COALESCE(${MediaStore.Audio.Media.IS_RECORDING}, 0) = 0"
+            sel to null
         }
     }
 
@@ -488,8 +618,8 @@ fun loadAudioFiles(
 
         while (cursor.moveToNext()) {
             val id = cursor.getLong(idColumn)
-            val title = cursor.getString(titleColumn)?.takeIf { it.isNotBlank() } ?: "Sconosciuto"
-            val artist = cursor.getString(artistColumn)?.takeIf { it.isNotBlank() } ?: "Artista sconosciuto"
+            val rawTitle = cursor.getString(titleColumn)?.takeIf { it.isNotBlank() } ?: "Sconosciuto"
+            val rawArtist = cursor.getString(artistColumn)?.takeIf { it.isNotBlank() } ?: "Artista sconosciuto"
             val duration = cursor.getLong(durationColumn)
             val albumId = cursor.getLong(albumIdColumn)
             val album = cursor.getString(albumColumn)?.takeIf { it.isNotBlank() } ?: "Album sconosciuto"
@@ -499,12 +629,17 @@ fun loadAudioFiles(
             val displayName = if (displayNameColumn >= 0) cursor.getString(displayNameColumn)?.trim().orEmpty() else ""
             val albumArtist = if (albumArtistColumn >= 0) cursor.getString(albumArtistColumn)?.trim().orEmpty() else ""
             val fileSizeBytes = if (sizeColumn >= 0 && !cursor.isNull(sizeColumn)) cursor.getLong(sizeColumn) else -1L
+            val isInsideMusicDir = relativePath.replace('\\', '/').trimStart('/').startsWith("music/", ignoreCase = true)
+            val hasCompleteTags = hasAuthenticMusicMetadata(rawArtist, album)
             val isSystemNonMusic = isFlagColumnTrue(isRecordingColumn) ||
                 isFlagColumnTrue(isRingtoneColumn) ||
                 isFlagColumnTrue(isNotificationColumn) ||
                 isFlagColumnTrue(isAlarmColumn) ||
-                isFlagColumnTrue(isPodcastColumn) ||
-                isFlagColumnTrue(isAudiobookColumn)
+                ((isFlagColumnTrue(isPodcastColumn) || isFlagColumnTrue(isAudiobookColumn)) && !(isInsideMusicDir && hasCompleteTags))
+
+            // Se i tag ID3 dell'artista sono assenti ("<unknown>", "Artista sconosciuto"), estrae automaticamente
+            // Artista e Titolo da pattern chiari "Artista - Canzone" nel titolo o nel nome file.
+            val (title, artist) = inferArtistAndTitleWhenUntagged(rawTitle, rawArtist, displayName)
 
             if (sourceMode == AudioSourceMode.INTELLIGENT &&
                 !isIntelligentMusicTrack(
@@ -567,23 +702,61 @@ fun loadAudioFiles(
     return audioList
 }
 
+internal fun inferArtistAndTitleWhenUntagged(
+    rawTitle: String,
+    rawArtist: String,
+    displayName: String
+): Pair<String, String> {
+    if (!QuerySanitizer.isArtistUnknownOrDirty(rawArtist)) {
+        return rawTitle to rawArtist
+    }
+    val baseDisplayName = stripAudioExtension(displayName)
+    // Verifica un separatore simmetrico " - " nel titolo o nel nome file, preservando eventuali marker "(Unreleased)" nel titolo
+    val sourceCandidates = listOf(rawTitle, baseDisplayName).filter { it.isNotBlank() }
+    for (source in sourceCandidates) {
+        val dashMatch = Regex("""\s+[-–—−]\s+""").find(source) ?: continue
+        val left = QuerySanitizer.cleanArtistString(source.substring(0, dashMatch.range.first)).trim()
+        val right = source.substring(dashMatch.range.last + 1).trim()
+        if (left.isNotBlank() &&
+            right.isNotBlank() &&
+            hasValidMusicArtist(left) &&
+            !matchesRecordingNamePattern(left, right) &&
+            QuerySanitizer.extractFallbackArtistAndTitle("$left - $right") != null
+        ) {
+            return right to left
+        }
+    }
+    return rawTitle to rawArtist
+}
+
 private val ALWAYS_GENERIC_ALBUM_NAMES = setOf(
     "album sconosciuto",
     "unknown album",
+    "unknown",
     "<unknown>",
     "download",
     "downloads",
+    "telegram",
+    "telegram audio",
+    "telegram documents",
+    "whatsapp audio",
     "music",
     "musica",
     "audio",
     "tracks",
+    "brani",
     "canzoni",
+    "singoli",
+    "singles",
+    "inediti",
+    "nuove",
+    "mp3",
+    "flac",
     "soundtrack"
 )
 
 private val AMBIGUOUS_UNKNOWN_ALBUM_NAMES = setOf(
-    "sconosciuto",
-    "unknown"
+    "sconosciuto"
 )
 
 private val VARIOUS_ARTISTS_NAMES = setOf(
@@ -670,9 +843,9 @@ fun isPartnerInCollab(soloArtist: String?, collabArtist: String?): Boolean {
 
 /**
  * Verifica se una stringa di album è generica o assente.
- * Un titolo letteralmente uguale a "Sconosciuto" o "Unknown" è considerato generico solo
- * quando non è accompagnato da un artista valido (es. file privo di tag); se invece l'artista
- * è noto, viene preservato come titolo autentico dell'album.
+ * "Sconosciuto" è il placeholder italiano standard di MediaStore per i brani privi di album,
+ * perciò è trattato come generico salvo quando il file possiede un `albumArtist` esplicito
+ * (es. salvato dall'Auto-Tagger) o appartiene all'album reale "Sconosciuto" di Silent Bob.
  */
 fun isGenericAlbum(
     name: String?,
@@ -683,13 +856,12 @@ fun isGenericAlbum(
     val normalized = name.trim().lowercase(java.util.Locale.ROOT)
     if (normalized in ALWAYS_GENERIC_ALBUM_NAMES) return true
     if (normalized in AMBIGUOUS_UNKNOWN_ALBUM_NAMES) {
-        val hasValidAlbumArtist = !albumArtist.isNullOrBlank() &&
+        val hasExplicitAlbumArtist = !albumArtist.isNullOrBlank() &&
             !isVariousArtists(albumArtist) &&
             !QuerySanitizer.isArtistUnknownOrDirty(albumArtist)
-        val hasValidArtist = !artist.isNullOrBlank() &&
-            !isVariousArtists(artist) &&
-            !QuerySanitizer.isArtistUnknownOrDirty(artist)
-        return !hasValidAlbumArtist && !hasValidArtist
+        if (hasExplicitAlbumArtist) return false
+        val isSilentBob = artist?.let { extractMainArtist(it).equals("Silent Bob", ignoreCase = true) } == true
+        return !isSilentBob
     }
     return false
 }
@@ -770,10 +942,25 @@ fun AudioTrack.matchesSoloArtist(soloArtistName: String): Boolean {
     val mainArtist = extractMainArtist(artist)
     val mainAlbumArtist = extractMainArtist(albumArtist)
 
-    return artist.trim().equals(target, ignoreCase = true) ||
-            albumArtist.trim().equals(target, ignoreCase = true) ||
-            (mainArtist.isNotBlank() && mainArtist.equals(target, ignoreCase = true)) ||
-            (mainAlbumArtist.isNotBlank() && mainAlbumArtist.equals(target, ignoreCase = true))
+    if (artist.trim().equals(target, ignoreCase = true) ||
+        albumArtist.trim().equals(target, ignoreCase = true) ||
+        (mainArtist.isNotBlank() && mainArtist.equals(target, ignoreCase = true)) ||
+        (mainAlbumArtist.isNotBlank() && mainAlbumArtist.equals(target, ignoreCase = true))
+    ) {
+        return true
+    }
+
+    // Se i tag ID3 dell'artista sono sconosciuti, controlla l'artista ricavabile da "Artista - Titolo" o cartella Unreleased
+    if (QuerySanitizer.isArtistUnknownOrDirty(artist) && QuerySanitizer.isArtistUnknownOrDirty(albumArtist)) {
+        val fallbackFromTitle = QuerySanitizer.extractFallbackArtistAndTitle(title)?.first?.let { extractMainArtist(it) }
+        if (!fallbackFromTitle.isNullOrBlank() && fallbackFromTitle.equals(target, ignoreCase = true)) return true
+        val fallbackFromFile = QuerySanitizer.cleanFileName(displayName).artist?.let { extractMainArtist(it) }
+        if (!fallbackFromFile.isNullOrBlank() && fallbackFromFile.equals(target, ignoreCase = true)) return true
+        val fallbackFromFolder = QuerySanitizer.extractUnreleasedFolderArtistHint(relativePath)?.let { extractMainArtist(it) }
+        if (!fallbackFromFolder.isNullOrBlank() && fallbackFromFolder.equals(target, ignoreCase = true)) return true
+    }
+
+    return false
 }
 
 /**
@@ -912,6 +1099,14 @@ fun groupTracksIntoAlbums(
     }
 
     fun resolveUnreleasedMainArtist(track: AudioTrack): String {
+        val fromOverride = unreleasedSnapshot.resolveArtistOverride(track)
+            ?.takeIf { !isVariousArtists(it) && !QuerySanitizer.isArtistUnknownOrDirty(it) }
+            ?.let { getMainArtist(it) }
+            .orEmpty()
+        if (isUsableArtistName(fromOverride)) {
+            return fromOverride
+        }
+
         val fromAlbumArtist = track.albumArtist.trim()
             .takeIf { it.isNotBlank() && !isVariousArtists(it) && !QuerySanitizer.isArtistUnknownOrDirty(it) }
             ?.let { getMainArtist(it) }
@@ -942,6 +1137,14 @@ fun groupTracksIntoAlbums(
             .orEmpty()
         if (isUsableArtistName(fromDisplayNameFallback)) {
             return fromDisplayNameFallback
+        }
+
+        val fromFolderHint = QuerySanitizer.extractUnreleasedFolderArtistHint(track.relativePath)
+            ?.takeIf { !isVariousArtists(it) && !QuerySanitizer.isArtistUnknownOrDirty(it) }
+            ?.let { getMainArtist(it) }
+            .orEmpty()
+        if (isUsableArtistName(fromFolderHint)) {
+            return fromFolderHint
         }
 
         return ""

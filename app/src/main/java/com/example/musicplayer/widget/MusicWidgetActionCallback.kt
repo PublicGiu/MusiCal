@@ -29,18 +29,41 @@ class MusicWidgetActionCallback : ActionCallback {
             else -> return
         }
 
-        val intent = Intent(context, PlaybackService::class.java).apply {
-            action = serviceAction
-            putExtra(PlaybackService.EXTRA_INTERNAL_TOKEN, PlaybackService.INTERNAL_FOREGROUND_TOKEN)
+        val isPauseRequest = actionName == ACTION_PLAY_PAUSE &&
+            WidgetStateStore.readState(context).isPlaying
+
+        if (isPauseRequest) {
+            // In caso di Pausa su servizio già attivo evitiamo di forzare startForegroundService()
+            // e la notifica fallback che interferirebbe con il rilascio foreground di Media3.
+            val normalIntent = buildServiceIntent(context, serviceAction, startedInForeground = false)
+            try {
+                context.startService(normalIntent)
+                return
+            } catch (_: Exception) {
+                // Fallback a startForegroundService se il sistema richiede promozione foreground
+            }
         }
 
+        val fgIntent = buildServiceIntent(context, serviceAction, startedInForeground = true)
         try {
-            ContextCompat.startForegroundService(context, intent)
+            ContextCompat.startForegroundService(context, fgIntent)
         } catch (_: ForegroundServiceStartNotAllowedException) {
             try {
-                context.startService(intent)
+                context.startService(buildServiceIntent(context, serviceAction, startedInForeground = false))
             } catch (_: Exception) {}
         } catch (_: Exception) {}
+    }
+
+    private fun buildServiceIntent(
+        context: Context,
+        serviceAction: String,
+        startedInForeground: Boolean
+    ): Intent {
+        return Intent(context, PlaybackService::class.java).apply {
+            action = serviceAction
+            putExtra(PlaybackService.EXTRA_INTERNAL_TOKEN, PlaybackService.INTERNAL_FOREGROUND_TOKEN)
+            putExtra(PlaybackService.EXTRA_STARTED_IN_FOREGROUND, startedInForeground)
+        }
     }
 
     companion object {

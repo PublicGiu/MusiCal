@@ -968,6 +968,7 @@ class MetadataEnricherCoordinator(
         val appliedMetadataMap = snapshot.map { (track, pw) -> track.id to pw.metadata }.toMap()
 
         val unreleasedToMark = mutableListOf<AudioTrack>()
+        val unreleasedArtistsById = mutableMapOf<Long, String>()
         val officialToUnmark = mutableListOf<AudioTrack>()
 
         snapshot.forEach { (track, pw) ->
@@ -979,6 +980,10 @@ class MetadataEnricherCoordinator(
                 successCount++
                 if (metadata.isUnreleased || isUnreleasedAlbumTitle(metadata.album)) {
                     unreleasedToMark.add(track)
+                    val mainArtist = extractMainArtist(metadata.albumArtist.ifBlank { metadata.artist })
+                    if (mainArtist.isNotBlank() && !QuerySanitizer.isArtistUnknownOrDirty(mainArtist)) {
+                        unreleasedArtistsById[track.id] = mainArtist
+                    }
                 } else {
                     officialToUnmark.add(track)
                 }
@@ -986,7 +991,7 @@ class MetadataEnricherCoordinator(
         }
 
         if (unreleasedToMark.isNotEmpty()) {
-            UnreleasedTrackStore.markUnreleased(appContext, unreleasedToMark)
+            UnreleasedTrackStore.markUnreleased(appContext, unreleasedToMark, unreleasedArtistsById)
         }
         if (officialToUnmark.isNotEmpty()) {
             UnreleasedTrackStore.unmarkUnreleased(appContext, officialToUnmark)
@@ -1018,11 +1023,8 @@ class MetadataEnricherCoordinator(
             }
             val candidateTracks = withContext(Dispatchers.Default) {
                 allTracks.filter { track ->
-                    !isTrackUnreleased(track, currentSnapshot) && (
-                        isGenericAlbum(track.album, track.artist, track.albumArtist) ||
-                            track.album.contains("(Brani singoli)") ||
-                            track.album.trim().lowercase(Locale.ROOT) in SCAN_CANDIDATE_PLATFORM_ALBUMS
-                        )
+                    !isTrackUnreleased(track, currentSnapshot) &&
+                        isUnreleasedScanCandidate(track)
                 }
             }
 
@@ -1038,16 +1040,18 @@ class MetadataEnricherCoordinator(
             val total = candidateTracks.size
             var processed = 0
             val newlyUnreleased = mutableListOf<AudioTrack>()
+            val resolvedArtistsById = mutableMapOf<Long, String>()
             val affectedArtists = mutableSetOf<String>()
             val officialMatches = LinkedHashMap<AudioTrack, EnrichedMetadata>()
             val lightweightOptions = EnricherOptions(
                 normalizeAlbum = true,
                 embedCover = false,
                 includeLyrics = false,
-                prioritizeStudioAlbum = true
+                prioritizeStudioAlbum = true,
+                treatUntaggedAlbumAsCandidate = true
             )
 
-            val chunks = candidateTracks.chunked(3)
+            val chunks = candidateTracks.chunked(2)
             for ((chunkIndex, chunk) in chunks.withIndex()) {
                 if (!isActive) return@launch
                 _unreleasedScanState.value = UnreleasedScanState.Scanning(
@@ -1073,11 +1077,10 @@ class MetadataEnricherCoordinator(
                         val mainArtist = extractMainArtist(enriched.albumArtist.ifBlank { enriched.artist })
                         if (mainArtist.isNotBlank() && !QuerySanitizer.isArtistUnknownOrDirty(mainArtist)) {
                             newlyUnreleased.add(track)
+                            resolvedArtistsById[track.id] = mainArtist
                             affectedArtists.add(mainArtist.lowercase(Locale.ROOT))
                         }
-                    } else if ((enriched.hasAuthoritativeDeezerAlbum() || !isGenericAlbum(enriched.album, enriched.artist, enriched.albumArtist)) &&
-                        !enriched.album.contains("(Brani singoli)")
-                    ) {
+                    } else if (enriched.hasAuthoritativeDeezerAlbum()) {
                         officialMatches[track] = enriched
                     }
                 }
@@ -1089,13 +1092,13 @@ class MetadataEnricherCoordinator(
                 )
 
                 if (chunkIndex < chunks.lastIndex) {
-                    delay(320L)
+                    delay(260L)
                 }
             }
 
             if (newlyUnreleased.isNotEmpty()) {
                 withContext(Dispatchers.IO) {
-                    UnreleasedTrackStore.markUnreleased(appContext, newlyUnreleased)
+                    UnreleasedTrackStore.markUnreleased(appContext, newlyUnreleased, resolvedArtistsById)
                 }
                 onUnreleasedGrouped()
             }
@@ -1173,6 +1176,27 @@ class MetadataEnricherCoordinator(
                 !isUnreleased &&
                 !isUnreleasedAlbumTitle(album) &&
                 !album.contains("(Brani singoli)")
+        }
+
+        internal fun isUnreleasedScanCandidate(track: AudioTrack): Boolean {
+            val trimmedAlbum = track.album.trim()
+            if (isGenericAlbum(trimmedAlbum, track.artist, track.albumArtist)) return true
+            if (trimmedAlbum.contains("(Brani singoli)")) return true
+            if (trimmedAlbum.lowercase(Locale.ROOT) in SCAN_CANDIDATE_PLATFORM_ALBUMS) return true
+
+            // Caso tipico Android MediaStore: file privo di tag ID3 TALB/TPE2/TRCK in cui MediaStore
+            // imposta ALBUM uguale al nome della cartella padre (es. "Music/Playboi Carti/Pissy Pamper.mp3")
+            if (track.albumArtist.isBlank() && track.trackNumber == 0) {
+                val parentFolder = track.relativePath
+                    .replace('\\', '/')
+                    .trim('/')
+                    .substringAfterLast('/')
+                    .trim()
+                if (parentFolder.isNotBlank() && trimmedAlbum.equals(parentFolder, ignoreCase = true)) {
+                    return true
+                }
+            }
+            return false
         }
 
         private val SCAN_CANDIDATE_PLATFORM_ALBUMS = setOf(

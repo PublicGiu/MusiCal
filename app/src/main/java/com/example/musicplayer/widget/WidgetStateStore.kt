@@ -6,8 +6,19 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.Log
 import android.util.Size
-import androidx.glance.appwidget.updateAll
+import androidx.datastore.preferences.core.MutablePreferences
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.glance.appwidget.GlanceAppWidgetManager
+import androidx.glance.appwidget.state.updateAppWidgetState
 import com.example.musicplayer.data.AudioTrack
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.io.FileOutputStream
 
@@ -48,6 +59,18 @@ internal fun resolveWidgetSizeTier(widthDp: Float, heightDp: Float): WidgetSizeT
 }
 
 /**
+ * Calcola lo stato effettivo di riproduzione per il widget, includendo il breve stato
+ * di buffering con `playWhenReady = true` subito dopo un cambio traccia.
+ */
+internal fun resolveEffectivePlayingState(
+    isPlaying: Boolean,
+    playWhenReady: Boolean,
+    playbackState: Int
+): Boolean {
+    return isPlaying || (playWhenReady && playbackState == androidx.media3.common.Player.STATE_BUFFERING)
+}
+
+/**
  * Archivio leggero e thread-safe per lo stato del widget e la miniatura copertina (192x192 JPEG)
  * salvata in `cacheDir/widget_cover.jpg` per evitare TransactionTooLargeException nei RemoteViews.
  */
@@ -65,10 +88,37 @@ object WidgetStateStore {
     private const val KEY_HAS_COVER = "has_cover"
     private const val KEY_COVER_VERSION = "cover_version"
 
+    // Chiavi DataStore Preferences usate da Jetpack Glance (PreferencesGlanceStateDefinition)
+    internal val GLANCE_TRACK_ID = longPreferencesKey(KEY_TRACK_ID)
+    internal val GLANCE_TITLE = stringPreferencesKey(KEY_TITLE)
+    internal val GLANCE_ARTIST = stringPreferencesKey(KEY_ARTIST)
+    internal val GLANCE_ALBUM = stringPreferencesKey(KEY_ALBUM)
+    internal val GLANCE_IS_PLAYING = booleanPreferencesKey(KEY_IS_PLAYING)
+    internal val GLANCE_HAS_COVER = booleanPreferencesKey(KEY_HAS_COVER)
+    internal val GLANCE_COVER_VERSION = longPreferencesKey(KEY_COVER_VERSION)
+    internal val GLANCE_STATE_REVISION = longPreferencesKey("state_revision")
+
+    private val syncMutex = Mutex()
+    private val _stateFlow = MutableStateFlow(MusicWidgetState())
+    val stateFlow: StateFlow<MusicWidgetState> = _stateFlow.asStateFlow()
+
+    @Volatile
+    private var isInitialized = false
+    @Volatile
+    private var stateRevision = 0L
     @Volatile
     private var lastSavedCoverTrackId: Long = -1L
     @Volatile
     private var lastSavedCoverArtUri: String? = null
+
+    fun ensureInitialized(context: Context): MusicWidgetState {
+        if (!isInitialized) {
+            val loaded = readState(context.applicationContext ?: context)
+            _stateFlow.value = loaded
+            isInitialized = true
+        }
+        return _stateFlow.value
+    }
 
     fun readState(context: Context): MusicWidgetState {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -94,6 +144,36 @@ object WidgetStateStore {
             .putBoolean(KEY_HAS_COVER, state.hasCover)
             .putLong(KEY_COVER_VERSION, state.coverVersion)
             .apply()
+        isInitialized = true
+        _stateFlow.value = state
+    }
+
+    internal fun writeToGlancePreferences(prefs: MutablePreferences, state: MusicWidgetState, revision: Long) {
+        prefs[GLANCE_TRACK_ID] = state.trackId
+        prefs[GLANCE_TITLE] = state.title
+        prefs[GLANCE_ARTIST] = state.artist
+        prefs[GLANCE_ALBUM] = state.album
+        prefs[GLANCE_IS_PLAYING] = state.isPlaying
+        prefs[GLANCE_HAS_COVER] = state.hasCover
+        prefs[GLANCE_COVER_VERSION] = state.coverVersion
+        prefs[GLANCE_STATE_REVISION] = revision
+    }
+
+    internal fun fromGlancePreferences(prefs: Preferences): MusicWidgetState? {
+        val trackId = prefs[GLANCE_TRACK_ID] ?: return null
+        return MusicWidgetState(
+            trackId = trackId,
+            title = prefs[GLANCE_TITLE] ?: "",
+            artist = prefs[GLANCE_ARTIST] ?: "",
+            album = prefs[GLANCE_ALBUM] ?: "",
+            isPlaying = prefs[GLANCE_IS_PLAYING] ?: false,
+            hasCover = prefs[GLANCE_HAS_COVER] ?: false,
+            coverVersion = prefs[GLANCE_COVER_VERSION] ?: 0L
+        )
+    }
+
+    internal fun nextMonotonicCoverVersion(previousVersion: Long, nowMs: Long = System.currentTimeMillis()): Long {
+        return maxOf(previousVersion + 1L, nowMs)
     }
 
     fun loadCoverBitmap(context: Context): Bitmap? {
@@ -107,8 +187,8 @@ object WidgetStateStore {
     }
 
     /**
-     * Aggiorna lo stato persistente e la miniatura copertina (solo se il brano o l'URI copertina sono cambiati),
-     * quindi richiede l'aggiornamento di tutte le istanze attive di [MusicPlayerWidget].
+     * Aggiorna in modo serializzato lo stato persistente, lo [stateFlow] reattivo, lo stato Glance
+     * (`PreferencesGlanceStateDefinition`) e la miniatura copertina, quindi aggiorna tutti i widget.
      */
     suspend fun syncAndRefreshWidgets(
         context: Context,
@@ -120,50 +200,59 @@ object WidgetStateStore {
         isPlaying: Boolean
     ) {
         val appContext = context.applicationContext ?: context
-        val prev = readState(appContext)
-        val artUriStr = albumArtUri?.toString()
-        val coverNeedsRefresh = (trackId != lastSavedCoverTrackId) || (artUriStr != lastSavedCoverArtUri)
+        syncMutex.withLock {
+            val prev = readState(appContext)
+            val artUriStr = albumArtUri?.toString()
+            val coverFileMissing = prev.hasCover && !File(appContext.cacheDir, COVER_FILE_NAME).exists()
+            val coverNeedsRefresh =
+                (trackId != lastSavedCoverTrackId) ||
+                    (artUriStr != lastSavedCoverArtUri) ||
+                    coverFileMissing
 
-        var hasCover = prev.hasCover
-        var coverVersion = prev.coverVersion
+            var hasCover = prev.hasCover
+            var coverVersion = prev.coverVersion
 
-        if (coverNeedsRefresh) {
-            lastSavedCoverTrackId = trackId
-            lastSavedCoverArtUri = artUriStr
-            val decoded = if (albumArtUri != null) decodeSmallCover(appContext, albumArtUri) else null
-            if (decoded != null) {
-                hasCover = writeCoverToCache(appContext, decoded)
-                decoded.recycle()
-            } else {
-                deleteCoverFromCache(appContext)
-                hasCover = false
+            if (coverNeedsRefresh) {
+                val decoded = if (albumArtUri != null) decodeSmallCover(appContext, albumArtUri) else null
+                if (decoded != null) {
+                    hasCover = writeCoverToCache(appContext, decoded)
+                    decoded.recycle()
+                } else {
+                    deleteCoverFromCache(appContext)
+                    hasCover = false
+                }
+                lastSavedCoverTrackId = trackId
+                lastSavedCoverArtUri = artUriStr
+                coverVersion = nextMonotonicCoverVersion(prev.coverVersion)
             }
-            coverVersion = System.currentTimeMillis()
-        }
 
-        val next = MusicWidgetState(
-            trackId = trackId,
-            title = title,
-            artist = artist,
-            album = album,
-            isPlaying = isPlaying,
-            hasCover = hasCover,
-            coverVersion = coverVersion
-        )
+            val next = MusicWidgetState(
+                trackId = trackId,
+                title = title,
+                artist = artist,
+                album = album,
+                isPlaying = isPlaying,
+                hasCover = hasCover,
+                coverVersion = coverVersion
+            )
 
-        if (next != prev) {
-            saveState(appContext, next)
-            refreshAllWidgets(appContext)
+            if (next != prev || !isInitialized) {
+                saveState(appContext, next)
+                refreshAllWidgets(appContext, next)
+            }
         }
     }
 
     suspend fun syncFromTrack(context: Context, track: AudioTrack?, isPlaying: Boolean) {
         if (track == null) {
             val appContext = context.applicationContext ?: context
-            val prev = readState(appContext)
-            if (prev.isPlaying != isPlaying) {
-                saveState(appContext, prev.copy(isPlaying = isPlaying))
-                refreshAllWidgets(appContext)
+            syncMutex.withLock {
+                val prev = readState(appContext)
+                if (prev.isPlaying != isPlaying || !isInitialized) {
+                    val next = prev.copy(isPlaying = isPlaying)
+                    saveState(appContext, next)
+                    refreshAllWidgets(appContext, next)
+                }
             }
             return
         }
@@ -178,9 +267,24 @@ object WidgetStateStore {
         )
     }
 
-    suspend fun refreshAllWidgets(context: Context) {
+    suspend fun refreshAllWidgets(context: Context, state: MusicWidgetState = readState(context)) {
+        val appContext = context.applicationContext ?: context
         try {
-            MusicPlayerWidget().updateAll(context.applicationContext ?: context)
+            val manager = GlanceAppWidgetManager(appContext)
+            val glanceIds = manager.getGlanceIds(MusicPlayerWidget::class.java)
+            if (glanceIds.isEmpty()) return
+
+            val revision = ++stateRevision
+            val widget = MusicPlayerWidget()
+            for (glanceId in glanceIds) {
+                updateAppWidgetState(
+                    context = appContext,
+                    glanceId = glanceId
+                ) { prefs ->
+                    writeToGlancePreferences(prefs, state, revision)
+                }
+                widget.update(appContext, glanceId)
+            }
         } catch (e: Exception) {
             Log.w(TAG, "Impossibile aggiornare i widget Glance: ${e.message}")
         }

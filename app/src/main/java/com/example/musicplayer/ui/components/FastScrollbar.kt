@@ -30,7 +30,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -54,7 +54,6 @@ import com.example.musicplayer.data.stripLeadingSortPunctuation
 import com.example.musicplayer.ui.theme.LocalMusicVioletNeon
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -78,6 +77,55 @@ fun extractAlphabeticalHeader(title: String): String {
     } else {
         "#"
     }
+}
+
+internal data class GridScrollTarget(
+    val itemIndex: Int,
+    val scrollOffsetPx: Int
+)
+
+internal fun computeGridScrollProgress(
+    totalItems: Int,
+    columns: Int,
+    firstVisibleItemIndex: Int,
+    firstVisibleItemScrollOffset: Int,
+    rowHeightPx: Int,
+    viewportHeightPx: Int
+): Float {
+    val safeColumns = columns.coerceAtLeast(1)
+    if (totalItems <= 1 || rowHeightPx <= 0 || viewportHeightPx <= 0) return 0f
+    val totalRows = (totalItems + safeColumns - 1) / safeColumns
+    val visibleRows = (viewportHeightPx.toFloat() / rowHeightPx.toFloat()).coerceAtLeast(1f)
+    val maxScrollRows = (totalRows.toFloat() - visibleRows).coerceAtLeast(0f)
+    if (maxScrollRows <= 0f) return 0f
+    val firstRow = firstVisibleItemIndex / safeColumns
+    val rowProgress = (firstVisibleItemScrollOffset.toFloat() / rowHeightPx.toFloat()).coerceIn(0f, 1f)
+    return ((firstRow.toFloat() + rowProgress) / maxScrollRows).coerceIn(0f, 1f)
+}
+
+internal fun computeGridScrollTarget(
+    progress: Float,
+    totalItems: Int,
+    columns: Int,
+    rowHeightPx: Int,
+    viewportHeightPx: Int
+): GridScrollTarget {
+    val safeColumns = columns.coerceAtLeast(1)
+    if (totalItems <= 1) return GridScrollTarget(0, 0)
+    val clampedProgress = progress.coerceIn(0f, 1f)
+    val totalRows = (totalItems + safeColumns - 1) / safeColumns
+    if (rowHeightPx <= 0 || viewportHeightPx <= 0) {
+        val targetRow = (clampedProgress * (totalRows - 1)).roundToInt().coerceIn(0, totalRows - 1)
+        return GridScrollTarget((targetRow * safeColumns).coerceIn(0, totalItems - 1), 0)
+    }
+    val visibleRows = (viewportHeightPx.toFloat() / rowHeightPx.toFloat()).coerceAtLeast(1f)
+    val maxScrollRows = (totalRows.toFloat() - visibleRows).coerceAtLeast(0f)
+    if (maxScrollRows <= 0f) return GridScrollTarget(0, 0)
+    val targetRowFloat = clampedProgress * maxScrollRows
+    val targetRow = targetRowFloat.toInt().coerceIn(0, totalRows - 1)
+    val offsetPx = ((targetRowFloat - targetRow) * rowHeightPx).roundToInt().coerceAtLeast(0)
+    val itemIndex = (targetRow * safeColumns).coerceIn(0, totalItems - 1)
+    return GridScrollTarget(itemIndex, offsetPx)
 }
 
 /**
@@ -125,7 +173,13 @@ fun FastScrollbar(
         firstVisibleIndex = firstVisibleIndex,
         isScrollInProgress = isScrollInProgress,
         scrollProgress = scrollProgress,
-        onScrollToIndex = { targetIndex -> state.scrollToItem(targetIndex) },
+        indexForProgress = { progress ->
+            (progress * (totalItems - 1)).roundToInt().coerceIn(0, (totalItems - 1).coerceAtLeast(0))
+        },
+        onScrollToProgress = { progress ->
+            val targetIndex = (progress * (totalItems - 1)).roundToInt().coerceIn(0, (totalItems - 1).coerceAtLeast(0))
+            state.scrollToItem(targetIndex)
+        },
         modifier = modifier,
         isAlphabetical = isAlphabetical,
         letterProvider = letterProvider,
@@ -138,6 +192,9 @@ fun FastScrollbar(
 
 /**
  * Barra di scorrimento rapido (Fast Scroller) per [LazyGridState].
+ *
+ * Utilizza metriche continue basate sulle righe reali (`rowHeightPx` e `viewportHeightPx`)
+ * per evitare oscillazioni del pollice e salti di allineamento nelle griglie 2x2, 3x3 e 4x4.
  */
 @Composable
 fun FastScrollbar(
@@ -157,24 +214,51 @@ fun FastScrollbar(
     val firstVisibleIndex by remember(gridState) {
         derivedStateOf { gridState.firstVisibleItemIndex }
     }
-    val scrollProgress by remember(gridState, totalItems, safeColumns) {
+
+    // Calcolo stabile dell'altezza riga e del viewport utile (evita oscillazioni ±columns durante lo scroll)
+    val gridMetrics by remember(gridState, totalItems, safeColumns) {
         derivedStateOf {
             val layoutInfo = gridState.layoutInfo
-            val visibleItems = layoutInfo.visibleItemsInfo
-            if (totalItems <= 1 || visibleItems.isEmpty()) return@derivedStateOf 0f
-
-            val first = visibleItems.first()
-            val firstIndex = gridState.firstVisibleItemIndex
-            val firstOffset = gridState.firstVisibleItemScrollOffset
-            val firstHeight = first.size.height.coerceAtLeast(1)
-            val itemProgress = (firstOffset.toFloat() / firstHeight.toFloat()).coerceIn(0f, 1f)
-            val floatIndex = firstIndex.toFloat() + itemProgress * safeColumns.toFloat()
-            val maxScrollIndex = (totalItems - visibleItems.size).coerceAtLeast(1).toFloat()
-            (floatIndex / maxScrollIndex).coerceIn(0f, 1f)
+            val first = layoutInfo.visibleItemsInfo.firstOrNull()
+            val rowHeightPx = if (first != null) {
+                (first.size.height + layoutInfo.mainAxisItemSpacing).coerceAtLeast(1)
+            } else {
+                0
+            }
+            val viewportHeightPx = (
+                layoutInfo.viewportEndOffset -
+                    layoutInfo.viewportStartOffset -
+                    layoutInfo.beforeContentPadding -
+                    layoutInfo.afterContentPadding
+                ).coerceAtLeast(0)
+            rowHeightPx to viewportHeightPx
         }
     }
-    val visibleItemsCount by remember(gridState) {
-        derivedStateOf { gridState.layoutInfo.visibleItemsInfo.size }
+
+    val scrollProgress by remember(gridState, totalItems, safeColumns) {
+        derivedStateOf {
+            val (rowHeightPx, viewportHeightPx) = gridMetrics
+            computeGridScrollProgress(
+                totalItems = totalItems,
+                columns = safeColumns,
+                firstVisibleItemIndex = gridState.firstVisibleItemIndex,
+                firstVisibleItemScrollOffset = gridState.firstVisibleItemScrollOffset,
+                rowHeightPx = rowHeightPx,
+                viewportHeightPx = viewportHeightPx
+            )
+        }
+    }
+
+    val visibleItemsCount by remember(gridState, totalItems, safeColumns) {
+        derivedStateOf {
+            val (rowHeightPx, viewportHeightPx) = gridMetrics
+            if (rowHeightPx > 0 && viewportHeightPx > 0) {
+                val visibleRows = (viewportHeightPx.toFloat() / rowHeightPx.toFloat()).coerceAtLeast(1f)
+                (visibleRows * safeColumns).roundToInt().coerceIn(1, totalItems.coerceAtLeast(1))
+            } else {
+                gridState.layoutInfo.visibleItemsInfo.size
+            }
+        }
     }
 
     FastScrollbarCore(
@@ -183,10 +267,26 @@ fun FastScrollbar(
         firstVisibleIndex = firstVisibleIndex,
         isScrollInProgress = isScrollInProgress,
         scrollProgress = scrollProgress,
-        onScrollToIndex = { targetIndex ->
-            // Allinea sempre all'inizio della riga secondo il numero di colonne attivo (2, 3 o 4)
-            val alignedIndex = (targetIndex / safeColumns) * safeColumns
-            gridState.scrollToItem(alignedIndex)
+        indexForProgress = { progress ->
+            val (rowHeightPx, viewportHeightPx) = gridMetrics
+            computeGridScrollTarget(
+                progress = progress,
+                totalItems = totalItems,
+                columns = safeColumns,
+                rowHeightPx = rowHeightPx,
+                viewportHeightPx = viewportHeightPx
+            ).itemIndex
+        },
+        onScrollToProgress = { progress ->
+            val (rowHeightPx, viewportHeightPx) = gridMetrics
+            val target = computeGridScrollTarget(
+                progress = progress,
+                totalItems = totalItems,
+                columns = safeColumns,
+                rowHeightPx = rowHeightPx,
+                viewportHeightPx = viewportHeightPx
+            )
+            gridState.scrollToItem(target.itemIndex, target.scrollOffsetPx)
         },
         modifier = modifier,
         isAlphabetical = isAlphabetical,
@@ -208,7 +308,8 @@ private fun FastScrollbarCore(
     firstVisibleIndex: Int,
     isScrollInProgress: Boolean,
     scrollProgress: Float,
-    onScrollToIndex: suspend (Int) -> Unit,
+    indexForProgress: (Float) -> Int,
+    onScrollToProgress: suspend (Float) -> Unit,
     modifier: Modifier = Modifier,
     isAlphabetical: Boolean = false,
     letterProvider: ((Int) -> String?)? = null,
@@ -221,12 +322,14 @@ private fun FastScrollbarCore(
     val viewConfig = LocalViewConfiguration.current
     val touchSlopPx = viewConfig.touchSlop
 
-    // Canale di scroll CONFLATED: assicura uno scroll rigorosamente sequenziale, scartando gli indici intermedi
-    // obsoleti ed eliminando la cancellazione a raffica di coroutine che causava lo sfarfallio visivo degli item.
-    val scrollChannel = remember { Channel<Int>(Channel.CONFLATED) }
+    // Canale di scroll CONFLATED + rememberUpdatedState: assicura scroll sequenziale aggiornato
+    // anche dopo cambi dinamici di colonne (es. 2x2 -> 3x3 -> 4x4) senza lambda stantie.
+    val currentOnScrollToProgress by rememberUpdatedState(onScrollToProgress)
+    val currentIndexForProgress by rememberUpdatedState(indexForProgress)
+    val scrollChannel = remember { Channel<Float>(Channel.CONFLATED) }
     LaunchedEffect(scrollChannel) {
-        for (targetIndex in scrollChannel) {
-            onScrollToIndex(targetIndex)
+        for (targetProgress in scrollChannel) {
+            currentOnScrollToProgress(targetProgress)
         }
     }
 
@@ -234,15 +337,23 @@ private fun FastScrollbarCore(
     var isDragging by remember { mutableStateOf(false) }
     var dragOffsetPx by remember { mutableFloatStateOf(0f) }
     var activeIndex by remember { mutableIntStateOf(0) }
+    var lockedDragThumbHeightPx by remember { mutableFloatStateOf(0f) }
 
     val minThumbHeightPx = with(density) { 48.dp.toPx() }
-    val thumbHeightPx by remember(totalItems, visibleItemsCount, trackHeightPx) {
+    val rawThumbHeightPx by remember(totalItems, visibleItemsCount, trackHeightPx) {
         derivedStateOf {
             if (trackHeightPx <= 0f || totalItems <= 0 || visibleItemsCount >= totalItems) return@derivedStateOf 0f
             val ratio = visibleItemsCount.toFloat() / totalItems.toFloat()
             val maxHeight = trackHeightPx * 0.45f
             (trackHeightPx * ratio).coerceIn(minThumbHeightPx, maxHeight.coerceAtLeast(minThumbHeightPx))
         }
+    }
+
+    // Durante il trascinamento blocca l'altezza del pollice per evitare qualsiasi jitter geometrico
+    val thumbHeightPx = if (isDragging && lockedDragThumbHeightPx > 0f) {
+        lockedDragThumbHeightPx
+    } else {
+        rawThumbHeightPx
     }
 
     val maxThumbOffsetPx by remember(trackHeightPx, thumbHeightPx) {
@@ -294,90 +405,102 @@ private fun FastScrollbarCore(
 
     val isInteractive = isVisible && thumbHeightPx > 0f && totalItems > 1
 
-    val gestureModifier = if (isInteractive) {
-        Modifier.pointerInput(totalItems, trackHeightPx, thumbHeightPx, isInteractive) {
-            if (trackHeightPx <= 0f || thumbHeightPx <= 0f) return@pointerInput
-            val maxOffset = (trackHeightPx - thumbHeightPx).coerceAtLeast(1f)
-            val thumbMarginPx = 12.dp.toPx()
+    // Riferimenti sempre aggiornati letti dentro pointerInput(Unit) per evitare cancellazioni mid-drag
+    // quando cambiano thumbHeightPx o visibleItemsCount durante lo scorrimento in griglia 3x3/4x4.
+    val latestIsInteractive by rememberUpdatedState(isInteractive)
+    val latestTrackHeightPx by rememberUpdatedState(trackHeightPx)
+    val latestThumbHeightPx by rememberUpdatedState(rawThumbHeightPx)
+    val latestCurrentThumbOffsetPx by rememberUpdatedState(currentThumbOffsetPx)
 
-            awaitEachGesture {
-                try {
-                    val down = awaitFirstDown(requireUnconsumed = false)
-                    val thumbTop = currentThumbOffsetPx - thumbMarginPx
-                    val thumbBottom = currentThumbOffsetPx + thumbHeightPx + thumbMarginPx
-                    val isTouchOnThumb = down.position.y in thumbTop..thumbBottom
+    val gestureModifier = Modifier.pointerInput(Unit) {
+        val thumbMarginPx = 12.dp.toPx()
 
-                    if (isTouchOnThumb) {
-                        down.consume()
-                        isDragging = true
-                        dragOffsetPx = (down.position.y - thumbHeightPx / 2f).coerceIn(0f, maxOffset)
-                        var progress = (dragOffsetPx / maxOffset).coerceIn(0f, 1f)
-                        var targetIndex = (progress * (totalItems - 1)).roundToInt().coerceIn(0, totalItems - 1)
-                        activeIndex = targetIndex
-                        scrollChannel.trySend(targetIndex)
-
-                        do {
-                            val event = awaitPointerEvent()
-                            val dragChange = event.changes.firstOrNull { it.id == down.id } ?: break
-                            if (dragChange.pressed) {
-                                val dragAmount = dragChange.position.y - dragChange.previousPosition.y
-                                if (dragAmount != 0f) {
-                                    dragChange.consume()
-                                    dragOffsetPx = (dragOffsetPx + dragAmount).coerceIn(0f, maxOffset)
-                                    progress = (dragOffsetPx / maxOffset).coerceIn(0f, 1f)
-                                    val newIndex = (progress * (totalItems - 1)).roundToInt().coerceIn(0, totalItems - 1)
-                                    if (newIndex != activeIndex) {
-                                        activeIndex = newIndex
-                                        scrollChannel.trySend(newIndex)
-                                    }
-                                }
-                            }
-                        } while (event.changes.any { it.pressed })
-                    } else {
-                        // Tocco FUORI dal pollice (es. sui 3 puntini o sulla freccia espandi):
-                        // NON consumare il down! Attendere per verificare se l'utente trascina (drag) o fa un semplice tap.
-                        var accumulatedDrag = 0f
-                        var dragStarted = false
-
-                        do {
-                            val event = awaitPointerEvent()
-                            val dragChange = event.changes.firstOrNull { it.id == down.id } ?: break
-                            if (dragChange.pressed) {
-                                val dragAmount = dragChange.position.y - dragChange.previousPosition.y
-                                accumulatedDrag += dragAmount
-
-                                if (!dragStarted && abs(accumulatedDrag) > touchSlopPx) {
-                                    dragStarted = true
-                                    isDragging = true
-                                    dragOffsetPx = (dragChange.position.y - thumbHeightPx / 2f).coerceIn(0f, maxOffset)
-                                    val progress = (dragOffsetPx / maxOffset).coerceIn(0f, 1f)
-                                    val newIndex = (progress * (totalItems - 1)).roundToInt().coerceIn(0, totalItems - 1)
-                                    activeIndex = newIndex
-                                    scrollChannel.trySend(newIndex)
-                                }
-
-                                if (dragStarted) {
-                                    dragChange.consume()
-                                    if (dragAmount != 0f) {
-                                        dragOffsetPx = (dragOffsetPx + dragAmount).coerceIn(0f, maxOffset)
-                                        val progress = (dragOffsetPx / maxOffset).coerceIn(0f, 1f)
-                                        val newIndex = (progress * (totalItems - 1)).roundToInt().coerceIn(0, totalItems - 1)
-                                        if (newIndex != activeIndex) {
-                                            activeIndex = newIndex
-                                            scrollChannel.trySend(newIndex)
-                                        }
-                                    }
-                                }
-                            }
-                        } while (event.changes.any { it.pressed })
-                    }
-                } finally {
-                    isDragging = false
+        awaitEachGesture {
+            try {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                val currentTrack = latestTrackHeightPx
+                val currentThumb = latestThumbHeightPx
+                if (!latestIsInteractive || currentTrack <= 0f || currentThumb <= 0f) {
+                    return@awaitEachGesture
                 }
+
+                val maxOffset = (currentTrack - currentThumb).coerceAtLeast(1f)
+                val thumbTop = latestCurrentThumbOffsetPx - thumbMarginPx
+                val thumbBottom = latestCurrentThumbOffsetPx + currentThumb + thumbMarginPx
+                val isTouchOnThumb = down.position.y in thumbTop..thumbBottom
+
+                if (isTouchOnThumb) {
+                    down.consume()
+                    lockedDragThumbHeightPx = currentThumb
+                    isDragging = true
+                    dragOffsetPx = (down.position.y - currentThumb / 2f).coerceIn(0f, maxOffset)
+                    var progress = (dragOffsetPx / maxOffset).coerceIn(0f, 1f)
+                    activeIndex = currentIndexForProgress(progress)
+                    scrollChannel.trySend(progress)
+
+                    do {
+                        val event = awaitPointerEvent()
+                        val dragChange = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (dragChange.pressed) {
+                            val dragAmount = dragChange.position.y - dragChange.previousPosition.y
+                            if (dragAmount != 0f) {
+                                dragChange.consume()
+                                dragOffsetPx = (dragOffsetPx + dragAmount).coerceIn(0f, maxOffset)
+                                progress = (dragOffsetPx / maxOffset).coerceIn(0f, 1f)
+                                activeIndex = currentIndexForProgress(progress)
+                                scrollChannel.trySend(progress)
+                            }
+                        }
+                    } while (event.changes.any { it.pressed })
+                } else {
+                    // Tocco FUORI dal pollice (es. sui 3 puntini o sul bordo destro della griglia 3x3):
+                    // NON consumare il down! Distingue drag verticale (fast scroll) da swipe orizzontale (HorizontalPager) o tap.
+                    var accumulatedX = 0f
+                    var accumulatedY = 0f
+                    var dragStarted = false
+
+                    do {
+                        val event = awaitPointerEvent()
+                        val dragChange = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (dragChange.pressed) {
+                            val deltaX = dragChange.position.x - dragChange.previousPosition.x
+                            val deltaY = dragChange.position.y - dragChange.previousPosition.y
+                            accumulatedX += deltaX
+                            accumulatedY += deltaY
+
+                            if (!dragStarted) {
+                                // Se il gesto è prevalentemente orizzontale, lascia il controllo a HorizontalPager
+                                if (abs(accumulatedX) > touchSlopPx && abs(accumulatedX) > abs(accumulatedY)) {
+                                    break
+                                }
+                                if (abs(accumulatedY) > touchSlopPx && abs(accumulatedY) >= abs(accumulatedX)) {
+                                    dragStarted = true
+                                    lockedDragThumbHeightPx = currentThumb
+                                    isDragging = true
+                                    dragOffsetPx = (dragChange.position.y - currentThumb / 2f).coerceIn(0f, maxOffset)
+                                    val progress = (dragOffsetPx / maxOffset).coerceIn(0f, 1f)
+                                    activeIndex = currentIndexForProgress(progress)
+                                    scrollChannel.trySend(progress)
+                                }
+                            }
+
+                            if (dragStarted) {
+                                dragChange.consume()
+                                if (deltaY != 0f) {
+                                    dragOffsetPx = (dragOffsetPx + deltaY).coerceIn(0f, maxOffset)
+                                    val progress = (dragOffsetPx / maxOffset).coerceIn(0f, 1f)
+                                    activeIndex = currentIndexForProgress(progress)
+                                    scrollChannel.trySend(progress)
+                                }
+                            }
+                        }
+                    } while (event.changes.any { it.pressed })
+                }
+            } finally {
+                isDragging = false
+                lockedDragThumbHeightPx = 0f
             }
         }
-    } else {
-        Modifier
     }
 
     Box(

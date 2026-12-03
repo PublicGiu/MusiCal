@@ -1,5 +1,6 @@
 package com.example.musicplayer.data
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -228,5 +229,173 @@ class AudioRepositoryIntelligentScanTest {
                 fileSizeBytes = 4_096L
             )
         )
+    }
+
+    @Test
+    fun `preserves real music downloaded from Telegram or WhatsApp Audio while blocking voice notes`() {
+        // Musica reale scaricata da Telegram (con tag artista o struttura Artista - Titolo) -> PRESERVATA
+        assertTrue(
+            isIntelligentMusicTrack(
+                relativePath = "Telegram/Telegram Audio/",
+                displayName = "Lazza - Cenere.mp3",
+                title = "Lazza - Cenere",
+                artist = "Artista sconosciuto",
+                album = "Telegram Audio",
+                durationMs = 208_000L
+            )
+        )
+        assertTrue(
+            isIntelligentMusicTrack(
+                relativePath = "Android/media/org.telegram.messenger/Telegram/Telegram Documents/",
+                displayName = "02 - Shoota.flac",
+                title = "Shoota",
+                artist = "Playboi Carti",
+                album = "Die Lit",
+                durationMs = 153_000L
+            )
+        )
+        assertTrue(
+            isIntelligentMusicTrack(
+                relativePath = "WhatsApp/Media/WhatsApp Audio/",
+                displayName = "Queen - Bohemian Rhapsody.mp3",
+                title = "Queen - Bohemian Rhapsody",
+                artist = "Artista sconosciuto",
+                album = "Sconosciuto",
+                durationMs = 354_000L
+            )
+        )
+
+        // Note vocali o file WhatsApp/Telegram privi di identità musicale -> ESCLUSI (anche se lunghi > 60s)
+        assertFalse(
+            isIntelligentMusicTrack(
+                relativePath = "WhatsApp/Media/WhatsApp Audio/",
+                displayName = "DOC-20261119-WA0005.m4a",
+                title = "DOC-20261119-WA0005",
+                artist = "Artista sconosciuto",
+                album = "Sconosciuto",
+                durationMs = 95_000L
+            )
+        )
+        assertFalse(
+            isIntelligentMusicTrack(
+                relativePath = "Download/",
+                displayName = "voice_note_long.opus",
+                title = "voice_note_long",
+                artist = "Artista sconosciuto",
+                album = "Download",
+                durationMs = 110_000L
+            )
+        )
+    }
+
+    @Test
+    fun `preserves real songs titled Voce Audio Call and long mixes over 20 minutes`() {
+        // Canzone reale intitolata "Voce" senza tag album in Download -> PRESERVATA
+        assertTrue(
+            isIntelligentMusicTrack(
+                relativePath = "Download/",
+                displayName = "Madame - Voce.mp3",
+                title = "Voce",
+                artist = "Madame",
+                album = "Download",
+                durationMs = 212_000L
+            )
+        )
+        assertTrue(
+            isIntelligentMusicTrack(
+                relativePath = "Download/",
+                displayName = "Chiamata persa.mp3",
+                title = "Chiamata persa",
+                artist = "Carl Brave",
+                album = "Sconosciuto",
+                durationMs = 195_000L
+            )
+        )
+        // Live / suite / DJ mix > 20 minuti in Music/ o con artista valido -> PRESERVATI
+        assertTrue(
+            isIntelligentMusicTrack(
+                relativePath = "Download/",
+                displayName = "Pink Floyd - Echoes Live at Pompeii.mp3",
+                title = "Echoes Live at Pompeii",
+                artist = "Pink Floyd",
+                album = "Download",
+                durationMs = 1_500_000L // 25 minuti
+            )
+        )
+        assertTrue(
+            isIntelligentMusicTrack(
+                relativePath = "Music/Mixes/",
+                displayName = "Boiler Room Set.mp3",
+                title = "Boiler Room Set",
+                artist = "Artista sconosciuto",
+                album = "Album sconosciuto",
+                durationMs = 3_300_000L // 55 minuti
+            )
+        )
+    }
+
+    @Test
+    fun `filters out social app media folders screen recordings UUIDs and epoch filenames`() {
+        assertFalse(
+            isIntelligentMusicTrack(
+                relativePath = "Android/media/com.zhiliaoapp.musically/cache/",
+                displayName = "reel_audio.m4a",
+                title = "reel_audio",
+                artist = "Artista sconosciuto",
+                album = "Sconosciuto",
+                durationMs = 45_000L
+            )
+        )
+        assertFalse(
+            isIntelligentMusicTrack(
+                relativePath = "Movies/CapCut/",
+                displayName = "lv_0_20261201183000.mp3",
+                title = "lv_0_20261201183000",
+                artist = "Artista sconosciuto",
+                album = "CapCut",
+                durationMs = 50_000L
+            )
+        )
+        assertFalse(
+            isIntelligentMusicTrack(
+                relativePath = "Download/",
+                displayName = "1733218940123.m4a",
+                title = "1733218940123",
+                artist = "Artista sconosciuto",
+                album = "Download",
+                durationMs = 65_000L
+            )
+        )
+        assertFalse(
+            isIntelligentMusicTrack(
+                relativePath = "Download/",
+                displayName = "f47ac10b-58cc-4372-a567-0e02b2c3d479.m4a",
+                title = "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+                artist = "Artista sconosciuto",
+                album = "Download",
+                durationMs = 80_000L
+            )
+        )
+        assertFalse(
+            isIntelligentMusicTrack(
+                relativePath = "Download/",
+                displayName = "19-11-2026 14-30.m4a",
+                title = "19-11-2026 14-30",
+                artist = "Artista sconosciuto",
+                album = "Download",
+                durationMs = 90_000L
+            )
+        )
+    }
+
+    @Test
+    fun `inferArtistAndTitleWhenUntagged extracts clean artist and title from filename or raw title`() {
+        val (title, artist) = inferArtistAndTitleWhenUntagged(
+            rawTitle = "Sconosciuto",
+            rawArtist = "Artista sconosciuto",
+            displayName = "Playboi Carti - Pissy Pamper (Unreleased).mp3"
+        )
+        assertEquals("Pissy Pamper (Unreleased)", title)
+        assertEquals("Playboi Carti", artist)
     }
 }

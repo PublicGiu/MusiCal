@@ -1,5 +1,6 @@
 package com.example.musicplayer.ui.components
 
+import android.net.Uri
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
@@ -18,6 +19,7 @@ import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -25,11 +27,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -40,6 +44,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Album
 import androidx.compose.material.icons.filled.AutoFixHigh
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MusicNote
@@ -67,7 +72,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -141,6 +149,7 @@ fun AlbumDetailView(
         album.findDuplicateTrackGroups(ignoredDuplicateKeys)
     }
     var showDuplicatesSheet by remember { mutableStateOf(false) }
+    var showCoverZoom by remember(album.id) { mutableStateOf(false) }
 
     val listState = rememberLazyListState()
     var isScrolledDown by remember { mutableStateOf(false) }
@@ -203,7 +212,8 @@ fun AlbumDetailView(
 
             Spacer(modifier = Modifier.width(4.dp))
 
-            // 2. Copertina adattiva dell'album (da 62dp a 44dp durante lo scroll)
+            // 2. Copertina adattiva dell'album (da 62dp a 44dp durante lo scroll, cliccabile per zoom)
+            var isImageError by remember(album.id, album.albumArtUri) { mutableStateOf(false) }
             Box(
                 modifier = Modifier
                     .layout { measurable, _ ->
@@ -213,11 +223,12 @@ fun AlbumDetailView(
                             placeable.placeRelative(0, 0)
                         }
                     }
-                    .clip(RoundedCornerShape(10.dp)),
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(enabled = album.albumArtUri != null && !isImageError) {
+                        showCoverZoom = true
+                    },
                 contentAlignment = Alignment.Center
             ) {
-                var isImageError by remember(album.id, album.albumArtUri) { mutableStateOf(false) }
-
                 if (album.albumArtUri != null && !isImageError) {
                     val context = LocalContext.current
                     val imageRequest = remember(album.albumArtUri) {
@@ -591,6 +602,15 @@ fun AlbumDetailView(
             }
         }
 
+        // Zoom a schermo intero della copertina dell'album
+        val zoomUri = album.albumArtUri
+        if (showCoverZoom && zoomUri != null) {
+            AlbumCoverZoomDialog(
+                albumArtUri = zoomUri,
+                onDismiss = { showCoverZoom = false }
+            )
+        }
+
         // Foglio di gestione e rimozione dei brani duplicati nell'album
         if (showDuplicatesSheet && duplicateGroups.isNotEmpty()) {
             AlbumDuplicatesSheet(
@@ -794,6 +814,102 @@ internal fun SwipeToQueueTrackItem(
                 }
         ) {
             content()
+        }
+    }
+}
+
+@Composable
+private fun AlbumCoverZoomDialog(
+    albumArtUri: Uri,
+    onDismiss: () -> Unit
+) {
+    val scaleAnim = remember { Animatable(0.75f) }
+    val alphaAnim = remember { Animatable(0f) }
+
+    LaunchedEffect(Unit) {
+        launch {
+            alphaAnim.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing)
+            )
+        }
+        launch {
+            scaleAnim.animateTo(
+                targetValue = 1f,
+                animationSpec = spring(
+                    dampingRatio = 0.82f,
+                    stiffness = Spring.StiffnessMediumLow
+                )
+            )
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
+    ) {
+        val context = LocalContext.current
+        val highResRequest = remember(albumArtUri) {
+            ImageRequest.Builder(context)
+                .data(albumArtUri)
+                .crossfade(false)
+                .allowHardware(true)
+                .build()
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.90f * alphaAnim.value))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onDismiss
+                )
+        ) {
+            AsyncImage(
+                model = highResRequest,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp)
+                    .aspectRatio(1f)
+                    .graphicsLayer {
+                        scaleX = scaleAnim.value
+                        scaleY = scaleAnim.value
+                        alpha = alphaAnim.value
+                    }
+                    .clip(RoundedCornerShape(18.dp))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {}
+                    )
+            )
+
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .statusBarsPadding()
+                    .padding(top = 12.dp, end = 16.dp)
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.50f))
+                    .graphicsLayer { alpha = alphaAnim.value }
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = stringResource(R.string.close),
+                    tint = Color.White,
+                    modifier = Modifier.size(24.dp)
+                )
+            }
         }
     }
 }

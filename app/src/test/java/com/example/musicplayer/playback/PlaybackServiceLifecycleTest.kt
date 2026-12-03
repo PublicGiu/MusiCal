@@ -85,4 +85,32 @@ class PlaybackServiceLifecycleTest {
         assertEquals(4, Media3BitmapLoader.calculateInSampleSize(3000, 3000, 512))
         assertEquals(1, Media3BitmapLoader.calculateInSampleSize(0, 0, 512))
     }
+
+    @Test
+    fun `resolveForegroundPromotionStrategy avoids overwriting active MediaStyle notification`() {
+        assertEquals(
+            PlaybackService.ForegroundPromotionStrategy.SKIP_ALREADY_FOREGROUND,
+            PlaybackService.resolveForegroundPromotionStrategy(
+                isForegroundActive = true,
+                hasMediaSession = true,
+                mediaItemCount = 5
+            )
+        )
+        assertEquals(
+            PlaybackService.ForegroundPromotionStrategy.DELEGATE_TO_MEDIA3,
+            PlaybackService.resolveForegroundPromotionStrategy(
+                isForegroundActive = false,
+                hasMediaSession = true,
+                mediaItemCount = 5
+            )
+        )
+        assertEquals(
+            PlaybackService.ForegroundPromotionStrategy.MEDIA_STYLE_FALLBACK,
+            PlaybackService.resolveForegroundPromotionStrategy(
+                isForegroundActive = false,
+                hasMediaSession = true,
+                mediaItemCount = 0
+            )
+        )
+    }
 }

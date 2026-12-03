@@ -1,6 +1,7 @@
 package com.example.musicplayer.data
 
 import android.content.Context
+import org.json.JSONObject
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
@@ -10,7 +11,9 @@ import java.util.concurrent.ConcurrentHashMap
  */
 data class UnreleasedSnapshot(
     val trackIds: Set<Long> = emptySet(),
-    val normalizedPaths: Set<String> = emptySet()
+    val normalizedPaths: Set<String> = emptySet(),
+    val artistByTrackId: Map<Long, String> = emptyMap(),
+    val artistByPath: Map<String, String> = emptyMap()
 ) {
     fun isEmpty(): Boolean = trackIds.isEmpty() && normalizedPaths.isEmpty()
 
@@ -18,6 +21,17 @@ data class UnreleasedSnapshot(
         if (track.id > 0L && track.id in trackIds) return true
         val pathKey = UnreleasedTrackStore.buildPathKey(track)
         return pathKey.isNotBlank() && pathKey in normalizedPaths
+    }
+
+    fun resolveArtistOverride(track: AudioTrack): String? {
+        if (track.id > 0L) {
+            artistByTrackId[track.id]?.takeIf { it.isNotBlank() }?.let { return it }
+        }
+        val pathKey = UnreleasedTrackStore.buildPathKey(track)
+        if (pathKey.isNotBlank()) {
+            artistByPath[pathKey]?.takeIf { it.isNotBlank() }?.let { return it }
+        }
+        return null
     }
 
     companion object {
@@ -34,9 +48,13 @@ object UnreleasedTrackStore {
     private const val PREFS_NAME = "unreleased_tracks_prefs"
     private const val KEY_TRACK_IDS = "track_ids"
     private const val KEY_TRACK_PATHS = "track_paths"
+    private const val KEY_ARTIST_BY_ID_JSON = "artist_by_id_json"
+    private const val KEY_ARTIST_BY_PATH_JSON = "artist_by_path_json"
 
     private val trackIdsCache = ConcurrentHashMap.newKeySet<Long>()
     private val trackPathsCache = ConcurrentHashMap.newKeySet<String>()
+    private val artistByIdCache = ConcurrentHashMap<Long, String>()
+    private val artistByPathCache = ConcurrentHashMap<String, String>()
 
     @Volatile
     private var isInitialized = false
@@ -52,6 +70,28 @@ object UnreleasedTrackStore {
                 val storedPaths = prefs.getStringSet(KEY_TRACK_PATHS, emptySet()).orEmpty()
                 storedIds.mapNotNull { it.toLongOrNull() }.forEach { trackIdsCache.add(it) }
                 storedPaths.filter { it.isNotBlank() }.forEach { trackPathsCache.add(it) }
+
+                val byIdRaw = prefs.getString(KEY_ARTIST_BY_ID_JSON, null)
+                if (!byIdRaw.isNullOrBlank()) {
+                    val obj = JSONObject(byIdRaw)
+                    val keys = obj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val id = k.toLongOrNull() ?: continue
+                        val artist = obj.optString(k, "").trim()
+                        if (artist.isNotBlank()) artistByIdCache[id] = artist
+                    }
+                }
+                val byPathRaw = prefs.getString(KEY_ARTIST_BY_PATH_JSON, null)
+                if (!byPathRaw.isNullOrBlank()) {
+                    val obj = JSONObject(byPathRaw)
+                    val keys = obj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val artist = obj.optString(k, "").trim()
+                        if (k.isNotBlank() && artist.isNotBlank()) artistByPathCache[k] = artist
+                    }
+                }
             } catch (_: Exception) {
             } finally {
                 isInitialized = true
@@ -74,7 +114,9 @@ object UnreleasedTrackStore {
         ensureInitialized(context)
         return UnreleasedSnapshot(
             trackIds = trackIdsCache.toSet(),
-            normalizedPaths = trackPathsCache.toSet()
+            normalizedPaths = trackPathsCache.toSet(),
+            artistByTrackId = artistByIdCache.toMap(),
+            artistByPath = artistByPathCache.toMap()
         )
     }
 
@@ -85,7 +127,11 @@ object UnreleasedTrackStore {
         return pathKey.isNotBlank() && trackPathsCache.contains(pathKey)
     }
 
-    fun markUnreleased(context: Context, tracks: Collection<AudioTrack>) {
+    fun markUnreleased(
+        context: Context,
+        tracks: Collection<AudioTrack>,
+        resolvedArtistsById: Map<Long, String> = emptyMap()
+    ) {
         if (tracks.isEmpty()) return
         ensureInitialized(context)
         synchronized(this) {
@@ -97,6 +143,15 @@ object UnreleasedTrackStore {
                 val pathKey = buildPathKey(track)
                 if (pathKey.isNotBlank() && trackPathsCache.add(pathKey)) {
                     changed = true
+                }
+                val resolvedArtist = resolvedArtistsById[track.id]?.trim().orEmpty()
+                if (resolvedArtist.isNotBlank()) {
+                    if (track.id > 0L && artistByIdCache.put(track.id, resolvedArtist) != resolvedArtist) {
+                        changed = true
+                    }
+                    if (pathKey.isNotBlank() && artistByPathCache.put(pathKey, resolvedArtist) != resolvedArtist) {
+                        changed = true
+                    }
                 }
             }
             if (changed) {
@@ -114,8 +169,14 @@ object UnreleasedTrackStore {
                 if (track.id > 0L && trackIdsCache.remove(track.id)) {
                     changed = true
                 }
+                if (track.id > 0L && artistByIdCache.remove(track.id) != null) {
+                    changed = true
+                }
                 val pathKey = buildPathKey(track)
                 if (pathKey.isNotBlank() && trackPathsCache.remove(pathKey)) {
+                    changed = true
+                }
+                if (pathKey.isNotBlank() && artistByPathCache.remove(pathKey) != null) {
                     changed = true
                 }
             }
@@ -132,10 +193,18 @@ object UnreleasedTrackStore {
     private fun persistLocked(context: Context) {
         try {
             val appContext = context.applicationContext ?: context
+            val byIdJson = JSONObject().apply {
+                artistByIdCache.forEach { (id, artist) -> put(id.toString(), artist) }
+            }.toString()
+            val byPathJson = JSONObject().apply {
+                artistByPathCache.forEach { (path, artist) -> put(path, artist) }
+            }.toString()
             appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putStringSet(KEY_TRACK_IDS, trackIdsCache.map { it.toString() }.toSet())
                 .putStringSet(KEY_TRACK_PATHS, trackPathsCache.toSet())
+                .putString(KEY_ARTIST_BY_ID_JSON, byIdJson)
+                .putString(KEY_ARTIST_BY_PATH_JSON, byPathJson)
                 .apply()
         } catch (_: Exception) {
         }

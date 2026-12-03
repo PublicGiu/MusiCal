@@ -72,6 +72,14 @@ object QuerySanitizer {
         """(?i)[\(\[]\s*(unreleased|leak|leaked|og\s*version|unmastered|snippet|vault)\s*[\)\]]"""
     )
 
+    private val SAFE_TITLE_TRAILING_DESCRIPTOR_REGEX = Regex(
+        """(?i)^(?:remaster(?:ed)?(?:\s+\d{4})?|explicit|clean|(?:radio|single|album|original|extended|club|short|vocal)\s+(?:edit|version|mix)|version|ver\.?|edit|bonus(?:\s+track)?|mono|stereo|deluxe(?:\s+(?:edition|version))?|anniversary(?:\s+edition)?|feat\.?\s+.*|ft\.?\s+.*|featuring\s+.*|with\s+.*)$"""
+    )
+
+    private val TRIBUTE_OR_TYPE_BEAT_REGEX = Regex(
+        """(?i)\b(type\s+beat|karaoke|tribute(?:\s+to)?|originally\s+performed\s+by|made\s+famous\s+by|in\s+the\s+style\s+of|8[\s-]?bit\s+version|lullaby\s+rendition|piano\s+cover|instrumental\s+cover)\b"""
+    )
+
     /**
      * Elenco ordinato (dal più lungo al più corto) di singoli artisti o band il cui nome canonico
      * contiene internamente una virgola (es. "Tyler, The Creator"), così da non spezzarli
@@ -303,6 +311,46 @@ object QuerySanitizer {
     }
 
     /**
+     * Confronto rigoroso dei titoli per la selezione automatica su Deezer e la scansione Unreleased:
+     * ammette differenze di descrittore di versione/edizione (es. "Remastered 2023", "Radio Edit"),
+     * ma rifiuta brani distinti che condividono solo il prefisso (es. "Ocean" vs "Ocean Eyes" o "Money Trees" vs "Money Trees Demo").
+     */
+    fun strictSearchTitlesMatch(titleA: String, titleB: String): Boolean {
+        if (titleA.isBlank() || titleB.isBlank()) return false
+        if (titleA.trim().equals(titleB.trim(), ignoreCase = true)) return true
+
+        val simpA = simplifyForComparison(titleA)
+        val simpB = simplifyForComparison(titleB)
+        if (simpA.isNotBlank() && simpA == simpB) return true
+
+        val coreA = simplifyForComparison(stripFeaturingAndEdition(titleA))
+        val coreB = simplifyForComparison(stripFeaturingAndEdition(titleB))
+        if (coreA.isNotBlank() && coreA == coreB) return true
+
+        val minLen = min(coreA.length, coreB.length)
+        if (minLen >= 4) {
+            val shorter = if (coreA.length <= coreB.length) coreA else coreB
+            val longer = if (coreA.length <= coreB.length) coreB else coreA
+            if (longer.startsWith("$shorter ")) {
+                val remainder = longer.removePrefix("$shorter ").trim()
+                if (SAFE_TITLE_TRAILING_DESCRIPTOR_REGEX.matches(remainder)) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /**
+     * Rileva se un titolo o nome artista appartiene a un reupload di terze parti (Type Beat, Karaoke, Tribute, Cover)
+     * che non deve mai essere scambiato per un'uscita ufficiale dell'artista originale.
+     */
+    fun isTributeOrTypeBeat(title: String, artist: String = ""): Boolean {
+        return TRIBUTE_OR_TYPE_BEAT_REGEX.containsMatchIn(title) ||
+            TRIBUTE_OR_TYPE_BEAT_REGEX.containsMatchIn(artist)
+    }
+
+    /**
      * Verifica se due stringhe artista sono compatibili (stesso artista principale o almeno un collaboratore in comune).
      */
     fun artistsMatch(artistA: String, artistB: String): Boolean {
@@ -496,6 +544,39 @@ object QuerySanitizer {
      * Se i tag ID3 correnti sono assenti, generici o contengono "Artista - Titolo" (o "Titolo - Artista"),
      * analizza ed estrae i termini puliti.
      */
+    private val NON_ARTIST_FOLDER_NAMES = setOf(
+        "music", "musica", "download", "downloads", "documents", "telegram",
+        "telegram audio", "telegram documents", "whatsapp", "whatsapp audio",
+        "unreleased", "leaks", "leak", "singles", "singoli", "inediti",
+        "nuove", "mp3", "flac", "audio", "songs", "brani", "canzoni",
+        "playlist", "playlists", "media", "android"
+    )
+
+    /**
+     * Se il percorso è del tipo `Music/<Artista>/Unreleased/` o `Music/<Artista>/Leaks/`,
+     * restituisce `<Artista>` come indizio affidabile quando tutti i tag sono assenti.
+     */
+    fun extractUnreleasedFolderArtistHint(relativePath: String): String? {
+        if (relativePath.isBlank()) return null
+        val segments = relativePath.replace('\\', '/')
+            .split('/')
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+        val unreleasedIdx = segments.indexOfFirst {
+            it.equals("unreleased", ignoreCase = true) ||
+                it.equals("leaks", ignoreCase = true) ||
+                it.equals("leak", ignoreCase = true) ||
+                it.equals("inediti", ignoreCase = true)
+        }
+        if (unreleasedIdx > 0) {
+            val parent = segments[unreleasedIdx - 1]
+            if (parent.lowercase(Locale.ROOT) !in NON_ARTIST_FOLDER_NAMES && !isArtistUnknownOrDirty(parent)) {
+                return cleanArtistString(parent).ifBlank { parent }
+            }
+        }
+        return null
+    }
+
     fun getEffectiveSearchTerms(track: AudioTrack): Pair<String, String> {
         val isTitleDirty = isTitleUnknownOrDirty(track.title, track.displayName, track.artist, track.albumArtist)
         val isArtistDirty = isArtistUnknownOrDirty(track.artist)
@@ -520,11 +601,13 @@ object QuerySanitizer {
                 else -> titleSplit.second
             }
 
+            val folderArtistHint = extractUnreleasedFolderArtistHint(track.relativePath)
             val effectiveArtist = when {
                 !isArtistDirty -> cleanArtistString(track.artist)
                 !parsedFromTitleArtist.isNullOrBlank() -> parsedFromTitleArtist
                 !fileNameClean.artist.isNullOrBlank() -> cleanArtistString(fileNameClean.artist)
                 !isArtistUnknownOrDirty(track.albumArtist) -> cleanArtistString(track.albumArtist)
+                !folderArtistHint.isNullOrBlank() -> folderArtistHint
                 else -> ""
             }
             val rawFileCandidate = stripFeaturingAndEdition(fileNameClean.title).ifBlank { fileNameClean.title }

@@ -7,6 +7,9 @@ import com.example.musicplayer.data.tagger.model.DeezerSearchTrack
 import com.example.musicplayer.data.tagger.model.DeezerTrackDetail
 import com.example.musicplayer.data.tagger.sanitizer.QuerySanitizer
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -14,16 +17,20 @@ import org.json.JSONObject
 import java.io.IOException
 import java.net.URLEncoder
 
+internal class DeezerRateLimitException(message: String) : IOException(message)
+
 /**
  * Client HTTP per le API pubbliche di Deezer (senza chiave API).
  * Permette di effettuare ricerche brani, scaricare dettagli dell'album e la copertina in formato HD (1000x1000).
  */
 class DeezerApiClient(
-    private val client: OkHttpClient = SharedHttpClient.instance
+    private val client: OkHttpClient = SharedHttpClient.instance,
+    private val rateLimitBaseDelayMs: Long = 850L
 ) {
 
     private val baseUrl = "https://api.deezer.com"
     private val userAgent = "MusiCal/${com.example.musicplayer.BuildConfig.VERSION_NAME} (Android; Mobile)"
+    private val requestSemaphore = Semaphore(3)
 
     /**
      * Cerca una traccia su Deezer per titolo e artista.
@@ -186,31 +193,52 @@ class DeezerApiClient(
         }
     }
 
-    private fun executeSearch(query: String): List<DeezerSearchTrack> {
+    private suspend fun executeSearch(query: String): List<DeezerSearchTrack> {
         val encodedQuery = URLEncoder.encode(query, "UTF-8")
         val url = "$baseUrl/search?q=$encodedQuery&limit=15"
 
-        val request = Request.Builder()
-            .url(url)
-            .header("User-Agent", userAgent)
-            .get()
-            .build()
+        var lastRateLimitError: DeezerRateLimitException? = null
+        for (attempt in 1..4) {
+            try {
+                return requestSemaphore.withPermit {
+                    val request = Request.Builder()
+                        .url(url)
+                        .header("User-Agent", userAgent)
+                        .get()
+                        .build()
 
-        client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                throw IOException("Deezer HTTP ${response.code}")
+                    client.newCall(request).execute().use { response ->
+                        if (response.code == 429) {
+                            throw DeezerRateLimitException("Deezer HTTP 429")
+                        }
+                        if (!response.isSuccessful) {
+                            throw IOException("Deezer HTTP ${response.code}")
+                        }
+                        val body = response.body?.string().orEmpty()
+                        if (body.isBlank()) return@withPermit emptyList()
+
+                        parseSearchResponse(body)
+                    }
+                }
+            } catch (rateLimit: DeezerRateLimitException) {
+                lastRateLimitError = rateLimit
+                if (attempt < 4) {
+                    delay(rateLimitBaseDelayMs * attempt)
+                }
             }
-            val body = response.body?.string().orEmpty()
-            if (body.isBlank()) return emptyList()
-
-            return parseSearchResponse(body)
         }
+        throw lastRateLimitError ?: IOException("Deezer rate limit exceeded")
     }
 
     private fun parseSearchResponse(jsonStr: String): List<DeezerSearchTrack> {
         val json = JSONObject(jsonStr)
         if (json.has("error")) {
-            val errMsg = json.optJSONObject("error")?.optString("message", "Deezer error") ?: "Deezer error"
+            val errObj = json.optJSONObject("error")
+            val errCode = errObj?.optInt("code", 0) ?: 0
+            val errMsg = errObj?.optString("message", "Deezer error") ?: "Deezer error"
+            if (errCode == 4 || errMsg.contains("Quota", ignoreCase = true)) {
+                throw DeezerRateLimitException(errMsg)
+            }
             throw IOException(errMsg)
         }
         if (!json.has("data")) return emptyList()

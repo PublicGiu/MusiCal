@@ -269,7 +269,6 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             _isPlaying.value = isPlaying
             if (isPlaying) {
-                ensurePlaybackServiceForeground()
                 if (!queueCoordinator.hasRecordedPlayForRestoredTrack) {
                     queueCoordinator.hasRecordedPlayForRestoredTrack = true
                     _currentTrack.value?.let { current ->

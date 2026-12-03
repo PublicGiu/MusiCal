@@ -2,8 +2,11 @@ package com.example.musicplayer.widget
 
 import android.content.Context
 import android.content.SharedPreferences
+import androidx.datastore.preferences.core.mutablePreferencesOf
+import androidx.media3.common.Player
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.mockito.ArgumentMatchers.anyBoolean
@@ -33,7 +36,44 @@ class MusicWidgetStateTest {
     }
 
     @Test
-    fun widgetStateStore_roundTripsStateThroughSharedPreferences() {
+    fun resolveEffectivePlayingState_treatsBufferingWithPlayWhenReadyAsPlaying() {
+        assertTrue(resolveEffectivePlayingState(isPlaying = true, playWhenReady = true, playbackState = Player.STATE_READY))
+        assertTrue(resolveEffectivePlayingState(isPlaying = false, playWhenReady = true, playbackState = Player.STATE_BUFFERING))
+        assertFalse(resolveEffectivePlayingState(isPlaying = false, playWhenReady = false, playbackState = Player.STATE_BUFFERING))
+        assertFalse(resolveEffectivePlayingState(isPlaying = false, playWhenReady = false, playbackState = Player.STATE_READY))
+        assertFalse(resolveEffectivePlayingState(isPlaying = false, playWhenReady = true, playbackState = Player.STATE_ENDED))
+    }
+
+    @Test
+    fun nextMonotonicCoverVersion_alwaysIncreasesEvenOnSameMillisecond() {
+        assertEquals(1001L, WidgetStateStore.nextMonotonicCoverVersion(previousVersion = 1000L, nowMs = 1000L))
+        assertEquals(1001L, WidgetStateStore.nextMonotonicCoverVersion(previousVersion = 1000L, nowMs = 950L))
+        assertEquals(2000L, WidgetStateStore.nextMonotonicCoverVersion(previousVersion = 1000L, nowMs = 2000L))
+    }
+
+    @Test
+    fun glancePreferences_roundTripsWidgetStateAndHandlesEmpty() {
+        val emptyPrefs = mutablePreferencesOf()
+        assertNull(WidgetStateStore.fromGlancePreferences(emptyPrefs))
+
+        val expected = MusicWidgetState(
+            trackId = 99L,
+            title = "Instant Crush",
+            artist = "Daft Punk",
+            album = "Random Access Memories",
+            isPlaying = true,
+            hasCover = true,
+            coverVersion = 777L
+        )
+        val prefs = mutablePreferencesOf()
+        WidgetStateStore.writeToGlancePreferences(prefs, expected, revision = 5L)
+
+        assertEquals(expected, WidgetStateStore.fromGlancePreferences(prefs))
+        assertEquals(5L, prefs[WidgetStateStore.GLANCE_STATE_REVISION])
+    }
+
+    @Test
+    fun widgetStateStore_roundTripsStateThroughSharedPreferencesAndUpdatesStateFlow() {
         val map = mutableMapOf<String, Any?>()
         val editor = mock(SharedPreferences.Editor::class.java)
         `when`(editor.putLong(anyString(), anyLong())).thenAnswer {
@@ -77,5 +117,6 @@ class MusicWidgetStateTest {
         val actual = WidgetStateStore.readState(context)
 
         assertEquals(expected, actual)
+        assertEquals(expected, WidgetStateStore.stateFlow.value)
     }
 }

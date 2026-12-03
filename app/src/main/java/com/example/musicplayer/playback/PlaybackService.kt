@@ -1,5 +1,6 @@
 package com.example.musicplayer.playback
 
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -20,12 +21,14 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
+import androidx.media3.session.MediaStyleNotificationHelper
 import androidx.media3.session.SessionCommands
 import com.example.musicplayer.MainActivity
 import com.example.musicplayer.R
 import com.example.musicplayer.data.AppPreferences
 import com.example.musicplayer.data.LibraryCacheRepository
 import com.example.musicplayer.widget.WidgetStateStore
+import com.example.musicplayer.widget.resolveEffectivePlayingState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -103,6 +106,10 @@ class PlaybackService : MediaSessionService() {
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
+                syncWidgetFromPlayer(exoPlayer)
+            }
+
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
                 syncWidgetFromPlayer(exoPlayer)
             }
 
@@ -253,9 +260,9 @@ class PlaybackService : MediaSessionService() {
         when (action) {
             ACTION_START_FOREGROUND -> {
                 if (token == INTERNAL_FOREGROUND_TOKEN) {
-                    // Chiamata idempotente obbligatoria per rispettare sempre il contratto startForegroundService()
-                    // su Android 16 anche dopo pausa/ripresa in cui Media3 ha rimosso lo stato foreground.
-                    promoteToForegroundWithFallbackNotification()
+                    // Promozione sicura: se Media3 è già in foreground con la notifica MediaStyle
+                    // NON sovrascriviamo ID 1001 con una notifica semplice (che farebbe sparire il miniplayer in lock screen).
+                    promoteToForegroundSafely()
                 } else if (player?.playWhenReady != true) {
                     stopSelfResult(startId)
                 }
@@ -264,7 +271,10 @@ class PlaybackService : MediaSessionService() {
             ACTION_WIDGET_NEXT,
             ACTION_WIDGET_PREVIOUS -> {
                 if (token == INTERNAL_FOREGROUND_TOKEN) {
-                    promoteToForegroundWithFallbackNotification()
+                    val startedInForeground = intent.getBooleanExtra(EXTRA_STARTED_IN_FOREGROUND, true)
+                    if (startedInForeground) {
+                        promoteToForegroundSafely()
+                    }
                     handleWidgetAction(action)
                 } else if (player?.playWhenReady != true) {
                     stopSelfResult(startId)
@@ -310,6 +320,7 @@ class PlaybackService : MediaSessionService() {
                 }
             }
         }
+        syncWidgetFromPlayer(exo)
     }
 
     private fun startPlaybackFromCachedLibrary(exo: ExoPlayer) {
@@ -362,7 +373,11 @@ class PlaybackService : MediaSessionService() {
         val artist = meta.artist?.toString().orEmpty()
         val album = meta.albumTitle?.toString().orEmpty()
         val artUri = meta.artworkUri
-        val playing = exo.isPlaying
+        val playing = resolveEffectivePlayingState(
+            isPlaying = exo.isPlaying,
+            playWhenReady = exo.playWhenReady,
+            playbackState = exo.playbackState
+        )
 
         widgetScope.launch {
             WidgetStateStore.syncAndRefreshWidgets(
@@ -394,12 +409,37 @@ class PlaybackService : MediaSessionService() {
                 setShowBadge(false)
                 setSound(null, null)
                 enableVibration(false)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
             }
             notificationManager.createNotificationChannel(channel)
         }
     }
 
-    private fun promoteToForegroundWithFallbackNotification() {
+    @OptIn(UnstableApi::class)
+    private fun promoteToForegroundSafely() {
+        val session = mediaSession
+        val itemCount = player?.mediaItemCount ?: 0
+        when (resolveForegroundPromotionStrategy(isForegroundActive, session != null, itemCount)) {
+            ForegroundPromotionStrategy.SKIP_ALREADY_FOREGROUND -> {
+                // Media3 sta già gestendo la notifica MediaStyle attiva in foreground su ID 1001.
+                return
+            }
+            ForegroundPromotionStrategy.DELEGATE_TO_MEDIA3 -> {
+                if (session != null) {
+                    onUpdateNotification(session, /* startInForegroundRequired= */ true)
+                }
+                if (!isForegroundActive) {
+                    promoteToForegroundWithMediaStyleFallback(session)
+                }
+            }
+            ForegroundPromotionStrategy.MEDIA_STYLE_FALLBACK -> {
+                promoteToForegroundWithMediaStyleFallback(session)
+            }
+        }
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun promoteToForegroundWithMediaStyleFallback(session: MediaSession?) {
         ensurePlaybackNotificationChannel()
         val openAppIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
@@ -410,18 +450,26 @@ class PlaybackService : MediaSessionService() {
             openAppIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+        val currentMeta = player?.currentMediaItem?.mediaMetadata
+        val title = currentMeta?.title?.toString()?.takeIf { it.isNotBlank() } ?: getString(R.string.app_name)
+        val artist = currentMeta?.artist?.toString()?.takeIf { it.isNotBlank() }
+
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_music_note)
-            .setContentTitle(getString(R.string.app_name))
+            .setContentTitle(title)
+            .apply { if (artist != null) setContentText(artist) }
             .setContentIntent(contentIntent)
             .setOngoing(true)
             .setSilent(true)
-            .setCategory(NotificationCompat.CATEGORY_SERVICE)
-            .build()
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
+        if (session != null) {
+            builder.setStyle(MediaStyleNotificationHelper.MediaStyle(session))
+        }
         try {
             startForeground(
                 FALLBACK_NOTIFICATION_ID,
-                notification,
+                builder.build(),
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
             )
             isForegroundActive = true
@@ -459,15 +507,37 @@ class PlaybackService : MediaSessionService() {
         super.onDestroy()
     }
 
+    internal enum class ForegroundPromotionStrategy {
+        SKIP_ALREADY_FOREGROUND,
+        DELEGATE_TO_MEDIA3,
+        MEDIA_STYLE_FALLBACK
+    }
+
     companion object {
         const val ACTION_START_FOREGROUND = "com.example.musicplayer.action.START_FOREGROUND"
         const val ACTION_WIDGET_PLAY_PAUSE = "com.example.musicplayer.action.WIDGET_PLAY_PAUSE"
         const val ACTION_WIDGET_NEXT = "com.example.musicplayer.action.WIDGET_NEXT"
         const val ACTION_WIDGET_PREVIOUS = "com.example.musicplayer.action.WIDGET_PREVIOUS"
         const val EXTRA_INTERNAL_TOKEN = "com.example.musicplayer.extra.INTERNAL_TOKEN"
+        const val EXTRA_STARTED_IN_FOREGROUND = "com.example.musicplayer.extra.STARTED_IN_FOREGROUND"
         internal val INTERNAL_FOREGROUND_TOKEN: String = java.util.UUID.randomUUID().toString()
         const val CHANNEL_ID = "musical_playback_channel"
         const val FALLBACK_NOTIFICATION_ID = 1001
+
+        internal fun resolveForegroundPromotionStrategy(
+            isForegroundActive: Boolean,
+            hasMediaSession: Boolean,
+            mediaItemCount: Int
+        ): ForegroundPromotionStrategy {
+            return when {
+                isForegroundActive && hasMediaSession && mediaItemCount > 0 ->
+                    ForegroundPromotionStrategy.SKIP_ALREADY_FOREGROUND
+                hasMediaSession && mediaItemCount > 0 ->
+                    ForegroundPromotionStrategy.DELEGATE_TO_MEDIA3
+                else ->
+                    ForegroundPromotionStrategy.MEDIA_STYLE_FALLBACK
+            }
+        }
 
         /**
          * Determina se `PlaybackService` deve arrestarsi alla rimozione del task dai recenti.

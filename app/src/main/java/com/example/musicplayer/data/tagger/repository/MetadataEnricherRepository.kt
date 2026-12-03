@@ -18,7 +18,8 @@ data class EnricherOptions(
     val normalizeAlbum: Boolean = true,
     val embedCover: Boolean = true,
     val includeLyrics: Boolean = true,
-    val prioritizeStudioAlbum: Boolean = true
+    val prioritizeStudioAlbum: Boolean = true,
+    val treatUntaggedAlbumAsCandidate: Boolean = false
 )
 
 /**
@@ -149,20 +150,36 @@ class MetadataEnricherRepository(
                 )
                 val isArtistDirty = QuerySanitizer.isArtistUnknownOrDirty(track.artist)
                 val fallbackSplit = QuerySanitizer.extractFallbackArtistAndTitle(track.title)
+                val fileSplit = if (track.displayName.isNotBlank()) {
+                    val fn = QuerySanitizer.cleanFileName(track.displayName)
+                    if (!fn.artist.isNullOrBlank() && fn.title.isNotBlank()) fn.artist to fn.title else null
+                } else null
+                val rawLowerAlbum = track.album.trim().lowercase(java.util.Locale.ROOT)
+                val isChannelLikeArtistTag = !isArtistDirty &&
+                    (fallbackSplit != null || fileSplit != null) &&
+                    CHANNEL_OR_UPLOADER_ARTIST_REGEX.containsMatchIn(track.artist) &&
+                    (isGenericAlbum(track.album, track.artist, track.albumArtist) || rawLowerAlbum in PLATFORM_OR_LEAK_ALBUM_NAMES)
+
                 val preservedTitle = when {
+                    isChannelLikeArtistTag && fallbackSplit != null -> fallbackSplit.second
+                    isChannelLikeArtistTag && fileSplit != null -> fileSplit.second
                     !isTitleDirty -> track.title.trim()
                     cleanTitle.isNotBlank() -> cleanTitle
                     fallbackSplit != null -> fallbackSplit.second
+                    fileSplit != null -> fileSplit.second
                     else -> track.title.trim()
                 }
                 val preservedArtist = when {
+                    isChannelLikeArtistTag && fallbackSplit != null -> fallbackSplit.first
+                    isChannelLikeArtistTag && fileSplit != null -> fileSplit.first
                     !isArtistDirty -> QuerySanitizer.cleanArtistString(track.artist).ifBlank { track.artist.trim() }
                     cleanArtist.isNotBlank() -> cleanArtist
                     fallbackSplit != null -> fallbackSplit.first
+                    fileSplit != null -> fileSplit.first
                     else -> track.artist.trim()
                 }
                 val rawPreservedAlbumArtist = track.albumArtist.trim()
-                    .takeIf { !QuerySanitizer.isArtistUnknownOrDirty(it) }
+                    .takeIf { !QuerySanitizer.isArtistUnknownOrDirty(it) && !isChannelLikeArtistTag }
                     ?: preservedArtist
                 val preservedAlbumArtist = QuerySanitizer.extractPrimaryAlbumArtist(rawPreservedAlbumArtist)
                     .ifBlank { rawPreservedAlbumArtist }
@@ -170,14 +187,19 @@ class MetadataEnricherRepository(
                 val extractedTrack = QuerySanitizer.extractTrackNumberFromFileName(track.displayName)
                 val hasValidArtistForUnreleased = preservedAlbumArtist.isNotBlank() &&
                     !QuerySanitizer.isArtistUnknownOrDirty(preservedAlbumArtist)
-                val rawLowerAlbum = track.album.trim().lowercase(java.util.Locale.ROOT)
-                val isLocalAlbumGeneric = isGenericAlbum(track.album, preservedArtist, preservedAlbumArtist)
-                val shouldAssignUnreleasedAlbum = hadSuccessfulDeezerQuery && hasValidArtistForUnreleased && (
-                    isLocalAlbumGeneric ||
-                        track.album.contains("(Brani singoli)") ||
-                        isUnreleasedAlbumTitle(track.album) ||
-                        rawLowerAlbum in PLATFORM_OR_LEAK_ALBUM_NAMES
-                    )
+                // Passiamo track.albumArtist reale (non sintetizzato) per riconoscere correttamente "Sconosciuto" sui file non taggati
+                val isLocalAlbumGeneric = isGenericAlbum(track.album, preservedArtist, track.albumArtist)
+                val hasExplicitUnreleasedHint = QuerySanitizer.hasExplicitUnreleasedMarker(track.title) ||
+                    QuerySanitizer.hasExplicitUnreleasedMarker(track.displayName)
+                val shouldAssignUnreleasedAlbum = (hadSuccessfulDeezerQuery || hasExplicitUnreleasedHint) &&
+                    hasValidArtistForUnreleased && (
+                        isLocalAlbumGeneric ||
+                            options.treatUntaggedAlbumAsCandidate ||
+                            hasExplicitUnreleasedHint ||
+                            track.album.contains("(Brani singoli)") ||
+                            isUnreleasedAlbumTitle(track.album) ||
+                            rawLowerAlbum in PLATFORM_OR_LEAK_ALBUM_NAMES
+                        )
                 val resolvedFallbackAlbum = when {
                     shouldAssignUnreleasedAlbum -> UNRELEASED_ALBUM_TITLE
                     options.normalizeAlbum && !isLocalAlbumGeneric -> QuerySanitizer.normalizeAlbumTitle(track.album)
@@ -596,26 +618,45 @@ class MetadataEnricherRepository(
         val hasKnownLocalAlbum = !isGenericAlbum(track.album, track.artist, track.albumArtist) &&
             !track.album.contains("(Brani singoli)")
         val normalizedLocalAlbum = if (hasKnownLocalAlbum) QuerySanitizer.normalizeAlbumTitle(track.album) else ""
+        val localWantsTribute = QuerySanitizer.isTributeOrTypeBeat(track.title, track.artist)
+        val localMarkedUnreleased = QuerySanitizer.hasExplicitUnreleasedMarker(track.title) ||
+            QuerySanitizer.hasExplicitUnreleasedMarker(track.displayName)
 
         // Filtra solo i candidati il cui titolo e artista sono effettivamente compatibili col brano cercato
         val compatible = candidates.filter { c ->
-            val titleMatch = QuerySanitizer.titlesMatch(cleanTitle, c.title) ||
-                QuerySanitizer.titlesMatch(cleanTitle, c.titleShort) ||
+            // Esclude reupload non ufficiali (Type Beat, Karaoke, Tribute, 8-Bit) salvo che il brano locale lo sia già
+            if (!localWantsTribute &&
+                (QuerySanitizer.isTributeOrTypeBeat(c.title, c.artistName) ||
+                    QuerySanitizer.isTributeOrTypeBeat(c.albumTitle, ""))
+            ) {
+                return@filter false
+            }
+
+            val titleMatch = QuerySanitizer.strictSearchTitlesMatch(cleanTitle, c.title) ||
+                QuerySanitizer.strictSearchTitlesMatch(cleanTitle, c.titleShort) ||
                 (isLocalTitleClean && (
-                    QuerySanitizer.titlesMatch(track.title, c.title) ||
-                        QuerySanitizer.titlesMatch(track.title, c.titleShort)
+                    QuerySanitizer.strictSearchTitlesMatch(track.title, c.title) ||
+                        QuerySanitizer.strictSearchTitlesMatch(track.title, c.titleShort)
                     ))
 
-            val artistMatch = isLocalArtistUnknown ||
-                QuerySanitizer.artistsMatch(cleanArtist, c.artistName) ||
-                QuerySanitizer.artistsMatch(track.artist, c.artistName) ||
-                (track.albumArtist.isNotBlank() && QuerySanitizer.artistsMatch(track.albumArtist, c.artistName)) ||
-                QuerySanitizer.artistsMatch(cleanArtist, c.title)
-
-            val durationAcceptable = if (actualSec != null && c.duration > 0) {
-                abs(c.duration - actualSec) <= 25L
+            // Non confrontiamo mai cleanArtist con c.title per evitare falsi match su "<Artist> Type Beat" di sconosciuti
+            val artistMatch = if (isLocalArtistUnknown) {
+                !localMarkedUnreleased && cleanTitle.length >= 4
             } else {
-                true
+                QuerySanitizer.artistsMatch(cleanArtist, c.artistName) ||
+                    QuerySanitizer.artistsMatch(track.artist, c.artistName) ||
+                    (track.albumArtist.isNotBlank() && QuerySanitizer.artistsMatch(track.albumArtist, c.artistName))
+            }
+
+            val maxDurationDeltaSec = when {
+                isLocalArtistUnknown -> 3L
+                localMarkedUnreleased -> 6L
+                else -> 25L
+            }
+            val durationAcceptable = if (actualSec != null && c.duration > 0) {
+                abs(c.duration - actualSec) <= maxDurationDeltaSec
+            } else {
+                !isLocalArtistUnknown
             }
 
             titleMatch && artistMatch && durationAcceptable
@@ -656,6 +697,10 @@ class MetadataEnricherRepository(
     }
 
     companion object {
+        private val CHANNEL_OR_UPLOADER_ARTIST_REGEX = Regex(
+            """(?i)\b(leaks?|archive|vault|unreleased|topic|channel|uploads?|reupload|bootlegs?|snippets?|edits?|type\s+beats?|instrumentals?)\b"""
+        )
+
         private val PLATFORM_OR_LEAK_ALBUM_NAMES = setOf(
             "youtube",
             "youtube music",
@@ -665,10 +710,23 @@ class MetadataEnricherRepository(
             "datpiff",
             "leak",
             "leaks",
+            "snippets",
+            "demos",
+            "demo",
+            "vault",
+            "throwaways",
+            "b-sides",
             "unreleased",
             "unreleased songs",
             "discord",
-            "telegram"
+            "telegram",
+            "telegram audio",
+            "whatsapp audio",
+            "spotify",
+            "local",
+            "singoli",
+            "singles",
+            "inediti"
         )
     }
 }

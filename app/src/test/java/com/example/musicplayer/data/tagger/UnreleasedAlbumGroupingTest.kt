@@ -6,12 +6,16 @@ import com.example.musicplayer.data.UNRELEASED_ALBUM_TITLE
 import com.example.musicplayer.data.UnreleasedSnapshot
 import com.example.musicplayer.data.findAlbumForTrack
 import com.example.musicplayer.data.groupTracksIntoAlbums
+import com.example.musicplayer.data.isGenericAlbum
 import com.example.musicplayer.data.isMixedOrGeneric
 import com.example.musicplayer.data.matchesArtist
 import com.example.musicplayer.data.tagger.client.DeezerApiClient
 import com.example.musicplayer.data.tagger.client.LrclibApiClient
 import com.example.musicplayer.data.tagger.repository.EnricherOptions
 import com.example.musicplayer.data.tagger.repository.MetadataEnricherRepository
+import com.example.musicplayer.data.tagger.sanitizer.QuerySanitizer
+import com.example.musicplayer.ui.tagger.MetadataEnricherCoordinator
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.runBlocking
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
@@ -423,5 +427,117 @@ class UnreleasedAlbumGroupingTest {
         assertEquals("Sconosciuto", grouped.first().title)
         assertEquals("Silent Bob", grouped.first().artist)
         assertFalse(grouped.first().isMixedOrGeneric())
+    }
+
+    @Test
+    fun `untagged tracks with album Sconosciuto or folder-copied album are scanned and grouped into Unreleased`() = runBlocking {
+        val mockUri = Mockito.mock(Uri::class.java)
+        val untaggedSconosciuto = AudioTrack(
+            id = 201L,
+            title = "Skeleton",
+            artist = "Playboi Carti",
+            album = "Sconosciuto",
+            albumArtist = "",
+            duration = 165_000L,
+            uri = mockUri,
+            relativePath = "Download/"
+        )
+        val folderCopiedAlbumTrack = AudioTrack(
+            id = 202L,
+            title = "Kid Cudi",
+            artist = "Playboi Carti",
+            album = "Playboi Carti",
+            albumArtist = "",
+            trackNumber = 0,
+            duration = 158_000L,
+            uri = mockUri,
+            relativePath = "Music/Playboi Carti/"
+        )
+
+        assertTrue(isGenericAlbum(untaggedSconosciuto.album, untaggedSconosciuto.artist, untaggedSconosciuto.albumArtist))
+        assertTrue(MetadataEnricherCoordinator.isUnreleasedScanCandidate(untaggedSconosciuto))
+        assertTrue(MetadataEnricherCoordinator.isUnreleasedScanCandidate(folderCopiedAlbumTrack))
+
+        // Simula anche recupero automatico da errore Deezer code=4 (Quota limit exceeded) + rifiuto Type Beat
+        val callCounter = AtomicInteger(0)
+        val mockClient = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                val attempt = callCounter.incrementAndGet()
+                val jsonBody = when {
+                    attempt == 1 -> """{"error":{"type":"Exception","message":"Quota limit exceeded","code":4}}"""
+                    else -> """
+                        {
+                          "data": [
+                            {
+                              "id": 999111,
+                              "title": "Skeleton (Playboi Carti Type Beat)",
+                              "title_short": "Skeleton (Playboi Carti Type Beat)",
+                              "duration": 165,
+                              "artist": { "name": "Random Beatmaker" },
+                              "album": { "id": 111, "title": "Type Beats Vol. 1" }
+                            }
+                          ]
+                        }
+                    """.trimIndent()
+                }
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(jsonBody.toResponseBody("application/json".toMediaType()))
+                    .build()
+            })
+            .build()
+
+        val repo = MetadataEnricherRepository(
+            deezerClient = DeezerApiClient(mockClient, rateLimitBaseDelayMs = 5L),
+            lrclibClient = LrclibApiClient(mockClient)
+        )
+        val scanOpts = EnricherOptions(
+            normalizeAlbum = true,
+            embedCover = false,
+            includeLyrics = false,
+            prioritizeStudioAlbum = true,
+            treatUntaggedAlbumAsCandidate = true
+        )
+
+        val res1 = repo.enrichTrack(untaggedSconosciuto, scanOpts).getOrThrow()
+        val res2 = repo.enrichTrack(folderCopiedAlbumTrack, scanOpts).getOrThrow()
+
+        assertTrue("Skeleton deve essere marcato Unreleased dopo retry rate-limit e scarto Type Beat", res1.isUnreleased)
+        assertEquals(UNRELEASED_ALBUM_TITLE, res1.album)
+        assertTrue("Brano senza tag con album uguale alla cartella deve essere marcato Unreleased", res2.isUnreleased)
+        assertEquals(UNRELEASED_ALBUM_TITLE, res2.album)
+    }
+
+    @Test
+    fun `strictSearchTitlesMatch rejects distinct song prefixes like Demo or Ocean Eyes and matchesArtist resolves untagged Unreleased`() {
+        assertFalse(QuerySanitizer.strictSearchTitlesMatch("Ocean", "Ocean Eyes"))
+        assertFalse(QuerySanitizer.strictSearchTitlesMatch("Money Trees", "Money Trees Demo"))
+        assertTrue(QuerySanitizer.strictSearchTitlesMatch("EARFQUAKE", "EARFQUAKE (Remastered 2023)"))
+
+        val mockUri = Mockito.mock(Uri::class.java)
+        val untaggedFileTrack = AudioTrack(
+            id = 305L,
+            title = "Cancun (Unreleased)",
+            artist = "Artista sconosciuto",
+            album = "Download",
+            duration = 148_000L,
+            uri = mockUri,
+            displayName = "Playboi Carti - Cancun (Unreleased).mp3"
+        )
+        val grouped = groupTracksIntoAlbums(
+            tracks = listOf(untaggedFileTrack),
+            unreleasedSnapshot = UnreleasedSnapshot(
+                trackIds = setOf(305L),
+                artistByTrackId = mapOf(305L to "Playboi Carti")
+            )
+        )
+        assertEquals(1, grouped.size)
+        val unreleasedAlbum = grouped.first()
+        assertEquals("Unreleased", unreleasedAlbum.title)
+        assertEquals("Playboi Carti", unreleasedAlbum.artist)
+        assertTrue("L'album Unreleased deve comparire nel profilo artista anche se il file non aveva tag ID3", unreleasedAlbum.matchesArtist("Playboi Carti"))
     }
 }

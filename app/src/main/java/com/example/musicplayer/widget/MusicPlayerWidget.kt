@@ -4,16 +4,19 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.datastore.preferences.core.Preferences
 import androidx.glance.ColorFilter
 import androidx.glance.GlanceId
 import androidx.glance.GlanceModifier
 import androidx.glance.GlanceTheme
 import androidx.glance.Image
 import androidx.glance.ImageProvider
-import androidx.glance.LocalContext
 import androidx.glance.LocalSize
 import androidx.glance.action.Action
 import androidx.glance.action.actionParametersOf
@@ -25,6 +28,7 @@ import androidx.glance.appwidget.action.actionStartActivity
 import androidx.glance.appwidget.cornerRadius
 import androidx.glance.appwidget.provideContent
 import androidx.glance.background
+import androidx.glance.currentState
 import androidx.glance.layout.Alignment
 import androidx.glance.layout.Box
 import androidx.glance.layout.Column
@@ -37,6 +41,8 @@ import androidx.glance.layout.height
 import androidx.glance.layout.padding
 import androidx.glance.layout.size
 import androidx.glance.layout.width
+import androidx.glance.state.GlanceStateDefinition
+import androidx.glance.state.PreferencesGlanceStateDefinition
 import androidx.glance.text.FontWeight
 import androidx.glance.text.Text
 import androidx.glance.text.TextAlign
@@ -55,11 +61,27 @@ class MusicPlayerWidget : GlanceAppWidget() {
 
     override val sizeMode: SizeMode = SizeMode.Exact
 
+    override val stateDefinition: GlanceStateDefinition<*> = PreferencesGlanceStateDefinition
+
     override suspend fun provideGlance(context: Context, id: GlanceId) {
-        val state = WidgetStateStore.readState(context)
-        val coverBitmap = if (state.hasCover) WidgetStateStore.loadCoverBitmap(context) else null
+        WidgetStateStore.ensureInitialized(context)
 
         provideContent {
+            // Lettura reattiva sia dello stato Glance (persistito da updateAppWidgetState)
+            // sia dello StateFlow in memoria per ricomposizioni immediate dentro la sessione attiva.
+            val glancePrefs = currentState<Preferences>()
+            val liveState by WidgetStateStore.stateFlow.collectAsState()
+            val state = remember(glancePrefs, liveState) {
+                if (liveState.hasTrack) {
+                    liveState
+                } else {
+                    WidgetStateStore.fromGlancePreferences(glancePrefs) ?: liveState
+                }
+            }
+            val coverBitmap = remember(state.hasCover, state.coverVersion) {
+                if (state.hasCover) WidgetStateStore.loadCoverBitmap(context) else null
+            }
+
             GlanceTheme(colors = MusicWidgetColorScheme.colors) {
                 val size = LocalSize.current
                 val tier = resolveWidgetSizeTier(size.width.value, size.height.value)

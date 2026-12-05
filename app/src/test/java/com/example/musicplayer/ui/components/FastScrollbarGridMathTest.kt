@@ -79,4 +79,50 @@ class FastScrollbarGridMathTest {
             0.0001f
         )
     }
+
+    @Test
+    fun thumbHitBoxBounds_coversOnlyThumbWithMarginAndClampsToTrack() {
+        // Pollice al centro della traccia
+        val mid = computeThumbHitBoxBounds(
+            currentThumbOffsetPx = 200f,
+            thumbHeightPx = 80f,
+            trackHeightPx = 1000f,
+            marginPx = 24f,
+            minHeightPx = 48f
+        )
+        assertEquals(176f, mid.topPx, 0.001f)
+        assertEquals(128f, mid.heightPx, 0.001f)
+
+        // Pollice in cima alla traccia (clamp a 0)
+        val top = computeThumbHitBoxBounds(
+            currentThumbOffsetPx = 0f,
+            thumbHeightPx = 80f,
+            trackHeightPx = 1000f,
+            marginPx = 24f,
+            minHeightPx = 48f
+        )
+        assertEquals(0f, top.topPx, 0.001f)
+        assertEquals(104f, top.heightPx, 0.001f)
+
+        // Pollice in fondo alla traccia (clamp a trackHeightPx)
+        val bottom = computeThumbHitBoxBounds(
+            currentThumbOffsetPx = 920f,
+            thumbHeightPx = 80f,
+            trackHeightPx = 1000f,
+            marginPx = 24f,
+            minHeightPx = 48f
+        )
+        assertEquals(896f, bottom.topPx, 0.001f)
+        assertEquals(104f, bottom.heightPx, 0.001f)
+
+        // Traccia vuota -> bounds vuoti
+        val empty = computeThumbHitBoxBounds(
+            currentThumbOffsetPx = 0f,
+            thumbHeightPx = 0f,
+            trackHeightPx = 0f,
+            marginPx = 24f,
+            minHeightPx = 48f
+        )
+        assertEquals(ThumbHitBoxBounds(0f, 0f), empty)
+    }
 }

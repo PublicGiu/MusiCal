@@ -427,25 +427,29 @@ fun AlbumGridItem(
 
                 if (isCompact && hasOptionsMenu) {
                     Box(
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(4.dp)
+                        modifier = Modifier.align(Alignment.TopEnd)
                     ) {
-                        Surface(
+                        Box(
                             modifier = Modifier
-                                .size(24.dp)
+                                .size(34.dp)
                                 .clip(CircleShape)
-                                .clickable { menuExpanded = true },
-                            color = Color.Black.copy(alpha = 0.48f),
-                            shape = CircleShape
+                                .clickable { menuExpanded = true }
+                                .padding(4.dp),
+                            contentAlignment = Alignment.TopEnd
                         ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.Default.MoreVert,
-                                    contentDescription = stringResource(R.string.options_for_item, album.title),
-                                    tint = Color.White,
-                                    modifier = Modifier.size(15.dp)
-                                )
+                            Surface(
+                                modifier = Modifier.size(24.dp),
+                                color = Color.Black.copy(alpha = 0.48f),
+                                shape = CircleShape
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Default.MoreVert,
+                                        contentDescription = stringResource(R.string.options_for_item, album.title),
+                                        tint = Color.White,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                }
                             }
                         }
                         AlbumOptionsDropdownMenu(

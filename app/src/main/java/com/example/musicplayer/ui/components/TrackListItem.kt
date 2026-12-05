@@ -5,6 +5,7 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -401,25 +402,29 @@ fun TrackGridItem(
 
                 if (isCompact && hasOptionsMenu) {
                     Box(
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(4.dp)
+                        modifier = Modifier.align(Alignment.TopEnd)
                     ) {
-                        Surface(
+                        Box(
                             modifier = Modifier
-                                .size(24.dp)
+                                .size(34.dp)
                                 .clip(CircleShape)
-                                .combinedClickable(onClick = { menuExpanded = true }),
-                            color = Color.Black.copy(alpha = 0.48f),
-                            shape = CircleShape
+                                .clickable { menuExpanded = true }
+                                .padding(4.dp),
+                            contentAlignment = Alignment.TopEnd
                         ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.Default.MoreVert,
-                                    contentDescription = stringResource(R.string.player_more_options),
-                                    tint = Color.White,
-                                    modifier = Modifier.size(15.dp)
-                                )
+                            Surface(
+                                modifier = Modifier.size(24.dp),
+                                color = Color.Black.copy(alpha = 0.48f),
+                                shape = CircleShape
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Default.MoreVert,
+                                        contentDescription = stringResource(R.string.player_more_options),
+                                        tint = Color.White,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                }
                             }
                         }
                         TrackOptionsDropdownMenu(

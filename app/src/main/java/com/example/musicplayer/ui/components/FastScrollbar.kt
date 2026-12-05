@@ -14,6 +14,7 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -41,9 +42,10 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
@@ -54,7 +56,6 @@ import com.example.musicplayer.data.stripLeadingSortPunctuation
 import com.example.musicplayer.ui.theme.LocalMusicVioletNeon
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
-import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
@@ -83,6 +84,28 @@ internal data class GridScrollTarget(
     val itemIndex: Int,
     val scrollOffsetPx: Int
 )
+
+internal data class ThumbHitBoxBounds(
+    val topPx: Float,
+    val heightPx: Float
+)
+
+internal fun computeThumbHitBoxBounds(
+    currentThumbOffsetPx: Float,
+    thumbHeightPx: Float,
+    trackHeightPx: Float,
+    marginPx: Float,
+    minHeightPx: Float
+): ThumbHitBoxBounds {
+    if (trackHeightPx <= 0f || thumbHeightPx <= 0f) {
+        return ThumbHitBoxBounds(0f, 0f)
+    }
+    val top = (currentThumbOffsetPx - marginPx).coerceIn(0f, trackHeightPx)
+    val bottom = (currentThumbOffsetPx + thumbHeightPx + marginPx).coerceIn(top, trackHeightPx)
+    val height = (bottom - top).coerceAtLeast(minHeightPx.coerceAtMost(trackHeightPx))
+    val adjustedTop = top.coerceAtMost((trackHeightPx - height).coerceAtLeast(0f))
+    return ThumbHitBoxBounds(topPx = adjustedTop, heightPx = height)
+}
 
 internal fun computeGridScrollProgress(
     totalItems: Int,
@@ -319,8 +342,6 @@ private fun FastScrollbarCore(
     draggedThumbColor: Color = LocalMusicVioletNeon
 ) {
     val density = LocalDensity.current
-    val viewConfig = LocalViewConfiguration.current
-    val touchSlopPx = viewConfig.touchSlop
 
     // Canale di scroll CONFLATED + rememberUpdatedState: assicura scroll sequenziale aggiornato
     // anche dopo cambi dinamici di colonne (es. 2x2 -> 3x3 -> 4x4) senza lambda stantie.
@@ -412,97 +433,8 @@ private fun FastScrollbarCore(
     val latestThumbHeightPx by rememberUpdatedState(rawThumbHeightPx)
     val latestCurrentThumbOffsetPx by rememberUpdatedState(currentThumbOffsetPx)
 
-    val gestureModifier = Modifier.pointerInput(Unit) {
-        val thumbMarginPx = 12.dp.toPx()
-
-        awaitEachGesture {
-            try {
-                val down = awaitFirstDown(requireUnconsumed = false)
-                val currentTrack = latestTrackHeightPx
-                val currentThumb = latestThumbHeightPx
-                if (!latestIsInteractive || currentTrack <= 0f || currentThumb <= 0f) {
-                    return@awaitEachGesture
-                }
-
-                val maxOffset = (currentTrack - currentThumb).coerceAtLeast(1f)
-                val thumbTop = latestCurrentThumbOffsetPx - thumbMarginPx
-                val thumbBottom = latestCurrentThumbOffsetPx + currentThumb + thumbMarginPx
-                val isTouchOnThumb = down.position.y in thumbTop..thumbBottom
-
-                if (isTouchOnThumb) {
-                    down.consume()
-                    lockedDragThumbHeightPx = currentThumb
-                    isDragging = true
-                    dragOffsetPx = (down.position.y - currentThumb / 2f).coerceIn(0f, maxOffset)
-                    var progress = (dragOffsetPx / maxOffset).coerceIn(0f, 1f)
-                    activeIndex = currentIndexForProgress(progress)
-                    scrollChannel.trySend(progress)
-
-                    do {
-                        val event = awaitPointerEvent()
-                        val dragChange = event.changes.firstOrNull { it.id == down.id } ?: break
-                        if (dragChange.pressed) {
-                            val dragAmount = dragChange.position.y - dragChange.previousPosition.y
-                            if (dragAmount != 0f) {
-                                dragChange.consume()
-                                dragOffsetPx = (dragOffsetPx + dragAmount).coerceIn(0f, maxOffset)
-                                progress = (dragOffsetPx / maxOffset).coerceIn(0f, 1f)
-                                activeIndex = currentIndexForProgress(progress)
-                                scrollChannel.trySend(progress)
-                            }
-                        }
-                    } while (event.changes.any { it.pressed })
-                } else {
-                    // Tocco FUORI dal pollice (es. sui 3 puntini o sul bordo destro della griglia 3x3):
-                    // NON consumare il down! Distingue drag verticale (fast scroll) da swipe orizzontale (HorizontalPager) o tap.
-                    var accumulatedX = 0f
-                    var accumulatedY = 0f
-                    var dragStarted = false
-
-                    do {
-                        val event = awaitPointerEvent()
-                        val dragChange = event.changes.firstOrNull { it.id == down.id } ?: break
-                        if (dragChange.pressed) {
-                            val deltaX = dragChange.position.x - dragChange.previousPosition.x
-                            val deltaY = dragChange.position.y - dragChange.previousPosition.y
-                            accumulatedX += deltaX
-                            accumulatedY += deltaY
-
-                            if (!dragStarted) {
-                                // Se il gesto è prevalentemente orizzontale, lascia il controllo a HorizontalPager
-                                if (abs(accumulatedX) > touchSlopPx && abs(accumulatedX) > abs(accumulatedY)) {
-                                    break
-                                }
-                                if (abs(accumulatedY) > touchSlopPx && abs(accumulatedY) >= abs(accumulatedX)) {
-                                    dragStarted = true
-                                    lockedDragThumbHeightPx = currentThumb
-                                    isDragging = true
-                                    dragOffsetPx = (dragChange.position.y - currentThumb / 2f).coerceIn(0f, maxOffset)
-                                    val progress = (dragOffsetPx / maxOffset).coerceIn(0f, 1f)
-                                    activeIndex = currentIndexForProgress(progress)
-                                    scrollChannel.trySend(progress)
-                                }
-                            }
-
-                            if (dragStarted) {
-                                dragChange.consume()
-                                if (deltaY != 0f) {
-                                    dragOffsetPx = (dragOffsetPx + deltaY).coerceIn(0f, maxOffset)
-                                    val progress = (dragOffsetPx / maxOffset).coerceIn(0f, 1f)
-                                    activeIndex = currentIndexForProgress(progress)
-                                    scrollChannel.trySend(progress)
-                                }
-                            }
-                        }
-                    } while (event.changes.any { it.pressed })
-                }
-            } finally {
-                isDragging = false
-                lockedDragThumbHeightPx = 0f
-            }
-        }
-    }
-
+    // Il Box contenitore NON ha pointerInput: i tocchi fuori dal pollice (es. i 3 puntini nella
+    // griglia 4x4) passano sempre direttamente alla griglia/lista sottostante.
     Box(
         modifier = modifier
             .width(36.dp)
@@ -510,7 +442,6 @@ private fun FastScrollbarCore(
             .onSizeChanged { size ->
                 trackHeightPx = size.height.toFloat()
             }
-            .then(gestureModifier)
     ) {
         if (alpha > 0.01f && thumbHeightPx > 0f) {
             // Disegno Hardware Canvas del pollice e della traccia
@@ -543,6 +474,76 @@ private fun FastScrollbarCore(
                     topLeft = Offset(left, top),
                     size = Size(widthPx, thumbHeightPx),
                     cornerRadius = CornerRadius(widthPx / 2f, widthPx / 2f)
+                )
+            }
+
+            // Area touch dedicata SOLO al pollice (larga 20.dp sul bordo destro, solo quando visibile).
+            // Così non intercetta mai i tap sui controlli delle card (es. 3 puntini in griglia 4x4).
+            if (isInteractive) {
+                val thumbMarginPx = with(density) { 8.dp.toPx() }
+                val hitBoxBounds = computeThumbHitBoxBounds(
+                    currentThumbOffsetPx = currentThumbOffsetPx,
+                    thumbHeightPx = thumbHeightPx,
+                    trackHeightPx = trackHeightPx,
+                    marginPx = thumbMarginPx,
+                    minHeightPx = minThumbHeightPx
+                )
+                val hitBoxHeightDp = with(density) { hitBoxBounds.heightPx.toDp() }
+                var placedTopInParentPx by remember { mutableFloatStateOf(hitBoxBounds.topPx) }
+
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .offset { IntOffset(0, hitBoxBounds.topPx.roundToInt()) }
+                        .width(20.dp)
+                        .height(hitBoxHeightDp)
+                        .onPlaced { coordinates ->
+                            placedTopInParentPx = coordinates.positionInParent().y
+                        }
+                        .pointerInput(Unit) {
+                            awaitEachGesture {
+                                try {
+                                    val down = awaitFirstDown(requireUnconsumed = false)
+                                    val currentTrack = latestTrackHeightPx
+                                    val currentThumb = latestThumbHeightPx
+                                    if (!latestIsInteractive || currentTrack <= 0f || currentThumb <= 0f) {
+                                        return@awaitEachGesture
+                                    }
+
+                                    down.consume()
+                                    val maxOffset = (currentTrack - currentThumb).coerceAtLeast(1f)
+                                    lockedDragThumbHeightPx = currentThumb
+                                    isDragging = true
+
+                                    val downTrackY = placedTopInParentPx + down.position.y
+                                    val grabOffsetInThumb = (downTrackY - latestCurrentThumbOffsetPx)
+                                        .coerceIn(0f, currentThumb)
+                                    dragOffsetPx = (downTrackY - grabOffsetInThumb).coerceIn(0f, maxOffset)
+                                    var progress = (dragOffsetPx / maxOffset).coerceIn(0f, 1f)
+                                    activeIndex = currentIndexForProgress(progress)
+                                    scrollChannel.trySend(progress)
+
+                                    do {
+                                        val event = awaitPointerEvent()
+                                        val dragChange = event.changes.firstOrNull { it.id == down.id } ?: break
+                                        if (dragChange.pressed) {
+                                            val currentTrackY = placedTopInParentPx + dragChange.position.y
+                                            val newOffset = (currentTrackY - grabOffsetInThumb).coerceIn(0f, maxOffset)
+                                            if (newOffset != dragOffsetPx) {
+                                                dragChange.consume()
+                                                dragOffsetPx = newOffset
+                                                progress = (dragOffsetPx / maxOffset).coerceIn(0f, 1f)
+                                                activeIndex = currentIndexForProgress(progress)
+                                                scrollChannel.trySend(progress)
+                                            }
+                                        }
+                                    } while (event.changes.any { it.pressed })
+                                } finally {
+                                    isDragging = false
+                                    lockedDragThumbHeightPx = 0f
+                                }
+                            }
+                        }
                 )
             }
 

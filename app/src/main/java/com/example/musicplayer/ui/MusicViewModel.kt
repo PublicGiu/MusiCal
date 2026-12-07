@@ -7,6 +7,7 @@ import android.content.ComponentName
 import android.content.Intent
 import android.content.IntentSender
 import android.net.Uri
+import android.os.Bundle
 import android.os.LocaleList
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
@@ -15,6 +16,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
 import androidx.media3.session.MediaController
+import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionToken
 import com.example.musicplayer.data.Album
 import com.example.musicplayer.data.AppLanguage
@@ -225,6 +227,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private val _isDynamicColorEnabled = MutableStateFlow(appPreferences.isDynamicColorEnabled())
     val isDynamicColorEnabled: StateFlow<Boolean> = _isDynamicColorEnabled.asStateFlow()
 
+    private val _isGaplessPlaybackEnabled = MutableStateFlow(appPreferences.isGaplessPlaybackEnabled())
+    val isGaplessPlaybackEnabled: StateFlow<Boolean> = _isGaplessPlaybackEnabled.asStateFlow()
+
     private val updateChecker = GithubUpdateChecker()
 
     private val _updateInfo = MutableStateFlow<AppUpdateInfo?>(null)
@@ -407,6 +412,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 controller.shuffleModeEnabled = false
                 queueCoordinator.syncShuffleFromPrefs()
                 queueCoordinator.setRepeatModeDirect(controller.repeatMode)
+                sendGaplessPlaybackCommand(_isGaplessPlaybackEnabled.value)
 
                 controller.currentMediaItem?.let { item ->
                     val trackId = item.mediaId.toLongOrNull()
@@ -549,6 +555,24 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         queueCoordinator.replenishAutoplayIfNeeded(referenceTrack)
     fun toggleAutoplay() = queueCoordinator.toggleAutoplay()
     fun setAutoplayEnabled(enabled: Boolean) = queueCoordinator.setAutoplayEnabled(enabled)
+
+    fun setGaplessPlaybackEnabled(enabled: Boolean) {
+        _isGaplessPlaybackEnabled.value = enabled
+        appPreferences.setGaplessPlaybackEnabled(enabled)
+        sendGaplessPlaybackCommand(enabled)
+    }
+
+    private fun sendGaplessPlaybackCommand(enabled: Boolean) {
+        val controller = mediaController ?: return
+        val command = SessionCommand(PlaybackService.COMMAND_SET_GAPLESS_PLAYBACK, Bundle.EMPTY)
+        val args = Bundle().apply {
+            putBoolean(PlaybackService.EXTRA_GAPLESS_ENABLED, enabled)
+        }
+        try {
+            controller.sendCustomCommand(command, args)
+        } catch (_: Exception) {
+        }
+    }
 
     fun seekTo(positionMs: Long) {
         playCountThresholdTracker.onManualSeek(positionMs)
@@ -845,6 +869,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 _appLanguage.value = appPreferences.getAppLanguage()
                 _isDynamicColorEnabled.value = appPreferences.isDynamicColorEnabled()
                 queueCoordinator.setAutoplayEnabled(appPreferences.isAutoplayEnabled())
+                setGaplessPlaybackEnabled(appPreferences.isGaplessPlaybackEnabled())
                 libraryCoordinator.refreshAfterBackupImport()
             }
             onResult(result)

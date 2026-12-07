@@ -42,6 +42,7 @@ class AppPreferencesTest {
     @Test
     fun testDefaultValuesWhenPrefsAreEmpty() {
         `when`(mockPrefs.getBoolean(eq("autoplay_enabled"), eq(true))).thenReturn(true)
+        `when`(mockPrefs.getBoolean(eq("gapless_playback_enabled"), eq(false))).thenReturn(false)
         `when`(mockPrefs.getBoolean(eq("dynamic_color"), eq(false))).thenReturn(false)
         `when`(mockPrefs.getString(eq("theme_mode"), eq(ThemeMode.SYSTEM.name))).thenReturn(ThemeMode.SYSTEM.name)
         `when`(mockPrefs.getString(eq("audio_source_mode"), eq(AudioSourceMode.INTELLIGENT.name))).thenReturn(AudioSourceMode.INTELLIGENT.name)
@@ -50,6 +51,7 @@ class AppPreferencesTest {
         val appPrefs = AppPreferences(mockContext)
 
         assertTrue("L'autoplay deve essere abilitato di default", appPrefs.isAutoplayEnabled())
+        assertFalse("La riproduzione senza pause deve essere disabilitata di default", appPrefs.isGaplessPlaybackEnabled())
         assertFalse("Il colore dinamico deve essere disabilitato di default per preservare l'identità cromatica dell'icona", appPrefs.isDynamicColorEnabled())
         assertEquals("Il tema deve essere SYSTEM di default", ThemeMode.SYSTEM, appPrefs.getThemeMode())
         assertEquals("La modalità sorgente deve essere INTELLIGENT di default", AudioSourceMode.INTELLIGENT, appPrefs.getAudioSourceMode())
@@ -79,6 +81,9 @@ class AppPreferencesTest {
 
         appPrefs.setAutoplayEnabled(false)
         Mockito.verify(mockEditor).putBoolean("autoplay_enabled", false)
+
+        appPrefs.setGaplessPlaybackEnabled(true)
+        Mockito.verify(mockEditor).putBoolean("gapless_playback_enabled", true)
 
         appPrefs.setThemeMode(ThemeMode.DARK)
         Mockito.verify(mockEditor).putString("theme_mode", ThemeMode.DARK.name)

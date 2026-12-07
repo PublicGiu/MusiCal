@@ -36,6 +36,7 @@ class AppPreferences(context: Context) {
 
     companion object {
         private const val KEY_AUTOPLAY_ENABLED = "autoplay_enabled"
+        private const val KEY_GAPLESS_PLAYBACK_ENABLED = "gapless_playback_enabled"
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_DYNAMIC_COLOR = "dynamic_color"
         private const val KEY_AUDIO_SOURCE_MODE = "audio_source_mode"
@@ -80,6 +81,17 @@ class AppPreferences(context: Context) {
 
     fun setAutoplayEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_AUTOPLAY_ENABLED, enabled).apply()
+    }
+
+    /**
+     * Riproduzione senza pause (rimozione silenzi/tempi morti tra i brani): default false.
+     */
+    fun isGaplessPlaybackEnabled(): Boolean {
+        return prefs.getBoolean(KEY_GAPLESS_PLAYBACK_ENABLED, false)
+    }
+
+    fun setGaplessPlaybackEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_GAPLESS_PLAYBACK_ENABLED, enabled).apply()
     }
 
     /**

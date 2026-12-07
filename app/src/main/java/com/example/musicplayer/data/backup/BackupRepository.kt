@@ -152,6 +152,7 @@ class BackupRepository(
 
         val prefsObj = JSONObject().apply {
             put("autoplayEnabled", appPreferences.isAutoplayEnabled())
+            put("gaplessPlaybackEnabled", appPreferences.isGaplessPlaybackEnabled())
             put("themeMode", appPreferences.getThemeMode().name)
             put("tracksViewMode", appPreferences.getTracksViewMode().name)
             put("albumsViewMode", appPreferences.getAlbumsViewMode().name)
@@ -451,6 +452,9 @@ class BackupRepository(
 
         if (prefsObj.has("autoplayEnabled")) {
             appPreferences.setAutoplayEnabled(prefsObj.optBoolean("autoplayEnabled", true))
+        }
+        if (prefsObj.has("gaplessPlaybackEnabled")) {
+            appPreferences.setGaplessPlaybackEnabled(prefsObj.optBoolean("gaplessPlaybackEnabled", false))
         }
         if (prefsObj.has("themeMode")) {
             runCatching { ThemeMode.valueOf(prefsObj.optString("themeMode")) }

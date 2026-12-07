@@ -77,6 +77,8 @@
     <string name="settings_section_playback">Playback &amp; Audio</string>
     <string name="settings_autoplay_title">Continuous autoplay</string>
     <string name="settings_autoplay_desc">Keep playing random songs when queue ends</string>
+    <string name="settings_gapless_title">Gapless playback</string>
+    <string name="settings_gapless_desc">Removes pauses and silence between tracks for continuous listening</string>
     <string name="settings_equalizer_title">Audio equalizer</string>
     <string name="settings_equalizer_desc">Adjust 5 frequency bands, bass boost and virtualizer</string>
     <string name="settings_sleep_timer_desc">Stop music with a timer or at the end of track with fade-out</string>

@@ -83,6 +83,7 @@ class BackupRepositoryTest {
 
         mockPrefs = mock(AppPreferences::class.java)
         `when`(mockPrefs.isAutoplayEnabled()).thenReturn(true)
+        `when`(mockPrefs.isGaplessPlaybackEnabled()).thenReturn(true)
         `when`(mockPrefs.getThemeMode()).thenReturn(ThemeMode.DARK)
         `when`(mockPrefs.getTracksViewMode()).thenReturn(SectionViewMode.LIST)
         `when`(mockPrefs.getAlbumsViewMode()).thenReturn(SectionViewMode.GRID_3)
@@ -151,6 +152,7 @@ class BackupRepositoryTest {
         assertTrue(json.has("listeningStats"))
         assertTrue(json.has("pendingScrobbles"))
         assertTrue(json.has("preferences"))
+        assertTrue(json.getJSONObject("preferences").getBoolean("gaplessPlaybackEnabled"))
         assertFalse(json.toString().contains("sessionKey"))
         assertFalse(json.toString().contains("sharedSecret"))
 
@@ -218,6 +220,7 @@ class BackupRepositoryTest {
         assertEquals(2, summary.restoredStatsCount)
         assertEquals(1, summary.restoredPendingScrobblesCount)
         assertTrue(summary.preferencesRestored)
+        verify(mockPrefs).setGaplessPlaybackEnabled(true)
         assertEquals(listOf("Ghost Band - Missing Song"), summary.unmatchedTrackLabels)
 
         val restoredPlaylists = playlistRepo.loadPlaylists()

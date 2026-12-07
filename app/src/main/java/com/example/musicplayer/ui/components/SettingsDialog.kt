@@ -171,6 +171,7 @@ fun SettingsDialog(
     val albumsViewMode by viewModel.albumsViewMode.collectAsState()
     val playlistsViewMode by viewModel.playlistsViewMode.collectAsState()
     val isAutoplayEnabled by viewModel.isAutoplayEnabled.collectAsState()
+    val isGaplessPlaybackEnabled by viewModel.isGaplessPlaybackEnabled.collectAsState()
     val tracks by viewModel.tracks.collectAsState()
     val albums by viewModel.albums.collectAsState()
     val stats by viewModel.stats.collectAsState()
@@ -466,6 +467,35 @@ fun SettingsDialog(
                             Switch(
                                 checked = isAutoplayEnabled,
                                 onCheckedChange = { viewModel.setAutoplayEnabled(it) }
+                            )
+                        }
+
+                        HorizontalDivider(
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                        )
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
+                                Text(
+                                    text = stringResource(R.string.settings_gapless_title),
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                                )
+                                Text(
+                                    text = stringResource(R.string.settings_gapless_desc),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = isGaplessPlaybackEnabled,
+                                onCheckedChange = { viewModel.setGaplessPlaybackEnabled(it) }
                             )
                         }
 

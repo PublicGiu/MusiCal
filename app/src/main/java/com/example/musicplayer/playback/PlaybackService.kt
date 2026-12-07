@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.AudioManager
+import android.os.Bundle
 import android.os.Process
 import androidx.annotation.OptIn
 import androidx.core.app.NotificationCompat
@@ -16,23 +17,36 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionParameters
+import androidx.media3.common.audio.SonicAudioProcessor
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.audio.SilenceSkippingAudioProcessor
 import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import androidx.media3.session.MediaStyleNotificationHelper
+import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionCommands
+import androidx.media3.session.SessionError
+import androidx.media3.session.SessionResult
 import com.example.musicplayer.MainActivity
 import com.example.musicplayer.R
 import com.example.musicplayer.data.AppPreferences
 import com.example.musicplayer.data.LibraryCacheRepository
 import com.example.musicplayer.widget.WidgetStateStore
 import com.example.musicplayer.widget.resolveEffectivePlayingState
+import com.google.common.util.concurrent.Futures
+import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -49,6 +63,13 @@ class PlaybackService : MediaSessionService() {
     private var bitmapLoader: Media3BitmapLoader? = null
     private var isForegroundActive = false
     private val widgetScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val silenceAnalyzer = TrackSilenceAnalyzer()
+    private var isGaplessPlaybackEnabled = false
+    private var currentTrackBoundsUri: String? = null
+    private var currentTrackBounds: TrackSilenceBounds? = null
+    private var gaplessAnalysisJob: Job? = null
+    private var gaplessMonitorJob: Job? = null
 
     @OptIn(UnstableApi::class)
     override fun onCreate() {
@@ -74,8 +95,38 @@ class PlaybackService : MediaSessionService() {
         val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         val allocatedAudioSessionId = audioManager.generateAudioSessionId()
 
+        // Pipeline audio con SilenceSkippingAudioProcessor tarato per musica (controllato dinamicamente
+        // solo sui bordi di inizio/fine brano tramite GaplessBoundaryPolicy)
+        val renderersFactory = object : DefaultRenderersFactory(this) {
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean
+            ): AudioSink {
+                val musicSilenceProcessor = SilenceSkippingAudioProcessor(
+                    GAPLESS_MIN_SILENCE_DURATION_US,
+                    GAPLESS_SILENCE_RETENTION_RATIO,
+                    GAPLESS_MAX_SILENCE_TO_KEEP_US,
+                    GAPLESS_MIN_VOLUME_PERCENT,
+                    GAPLESS_SILENCE_THRESHOLD_LEVEL
+                )
+                val processorChain = DefaultAudioSink.DefaultAudioProcessorChain(
+                    emptyArray(),
+                    musicSilenceProcessor,
+                    SonicAudioProcessor()
+                )
+                return DefaultAudioSink.Builder(context)
+                    .setEnableFloatOutput(enableFloatOutput)
+                    .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                    .setAudioProcessorChain(processorChain)
+                    .build()
+            }
+        }
+
+        isGaplessPlaybackEnabled = AppPreferences(this).isGaplessPlaybackEnabled()
+
         // Creazione dell'istanza di ExoPlayer con gestione Audio Focus e disconnessione cuffie
-        val exoPlayer = ExoPlayer.Builder(this)
+        val exoPlayer = ExoPlayer.Builder(this, renderersFactory)
             .setAudioAttributes(audioAttributes, true)
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(androidx.media3.common.C.WAKE_MODE_LOCAL)
@@ -103,10 +154,12 @@ class PlaybackService : MediaSessionService() {
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 syncWidgetFromPlayer(exoPlayer)
+                onGaplessTrackChanged(exoPlayer)
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 syncWidgetFromPlayer(exoPlayer)
+                updateGaplessMonitorLoop(exoPlayer)
             }
 
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
@@ -117,8 +170,20 @@ class PlaybackService : MediaSessionService() {
                 syncWidgetFromPlayer(exoPlayer)
             }
 
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int
+            ) {
+                applyGaplessBoundaryState(exoPlayer)
+            }
+
             override fun onPlaybackStateChanged(playbackState: Int) {
                 syncWidgetFromPlayer(exoPlayer)
+                if (playbackState == Player.STATE_READY) {
+                    scheduleSilenceAnalysisIfNeeded(exoPlayer)
+                    applyGaplessBoundaryState(exoPlayer)
+                }
             }
         })
 
@@ -187,7 +252,13 @@ class PlaybackService : MediaSessionService() {
                     controller: MediaSession.ControllerInfo
                 ): MediaSession.ConnectionResult {
                     if (isSelfOrNotificationController(session, controller)) {
-                        return MediaSession.ConnectionResult.AcceptedResultBuilder(session).build()
+                        val sessionCommands = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS
+                            .buildUpon()
+                            .add(SessionCommand(COMMAND_SET_GAPLESS_PLAYBACK, Bundle.EMPTY))
+                            .build()
+                        return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+                            .setAvailableSessionCommands(sessionCommands)
+                            .build()
                     }
                     if (isTrustedSystemController(session, controller)) {
                         val safePlayerCommands = Player.Commands.Builder()
@@ -213,6 +284,25 @@ class PlaybackService : MediaSessionService() {
                             .build()
                     }
                     return MediaSession.ConnectionResult.reject()
+                }
+
+                override fun onCustomCommand(
+                    session: MediaSession,
+                    controller: MediaSession.ControllerInfo,
+                    customCommand: SessionCommand,
+                    args: Bundle
+                ): ListenableFuture<SessionResult> {
+                    if (customCommand.customAction == COMMAND_SET_GAPLESS_PLAYBACK) {
+                        if (!isSelfOrNotificationController(session, controller)) {
+                            return Futures.immediateFuture(
+                                SessionResult(SessionError.ERROR_PERMISSION_DENIED)
+                            )
+                        }
+                        val enabled = args.getBoolean(EXTRA_GAPLESS_ENABLED, false)
+                        updateGaplessPlaybackMode(enabled)
+                        return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                    }
+                    return super.onCustomCommand(session, controller, customCommand, args)
                 }
             })
             .build()
@@ -492,8 +582,113 @@ class PlaybackService : MediaSessionService() {
         }
     }
 
+    @OptIn(UnstableApi::class)
+    private fun updateGaplessPlaybackMode(enabled: Boolean) {
+        isGaplessPlaybackEnabled = enabled
+        val exo = player ?: return
+        if (!enabled) {
+            gaplessMonitorJob?.cancel()
+            gaplessMonitorJob = null
+            gaplessAnalysisJob?.cancel()
+            gaplessAnalysisJob = null
+            if (exo.skipSilenceEnabled) {
+                exo.skipSilenceEnabled = false
+            }
+            return
+        }
+        onGaplessTrackChanged(exo)
+        updateGaplessMonitorLoop(exo)
+    }
+
+    private fun onGaplessTrackChanged(exo: ExoPlayer) {
+        val uri = exo.currentMediaItem?.localConfiguration?.uri
+        val uriStr = uri?.toString()
+        if (uriStr != currentTrackBoundsUri) {
+            currentTrackBoundsUri = uriStr
+            currentTrackBounds = uri?.let { silenceAnalyzer.getCached(it) }
+        }
+        scheduleSilenceAnalysisIfNeeded(exo)
+        applyGaplessBoundaryState(exo)
+    }
+
+    private fun scheduleSilenceAnalysisIfNeeded(exo: ExoPlayer) {
+        if (!isGaplessPlaybackEnabled) return
+        val uri = exo.currentMediaItem?.localConfiguration?.uri ?: return
+        val durationMs = exo.duration
+        if (durationMs <= 0L) return
+
+        val uriStr = uri.toString()
+        val cached = silenceAnalyzer.getCached(uri)
+        if (cached != null) {
+            if (currentTrackBoundsUri == uriStr) {
+                currentTrackBounds = cached
+            }
+            preAnalyzeNextTrackIfPossible(exo)
+            return
+        }
+
+        gaplessAnalysisJob?.cancel()
+        gaplessAnalysisJob = mainScope.launch {
+            val analyzed = silenceAnalyzer.analyze(applicationContext, uri, durationMs)
+            if (player === exo && exo.currentMediaItem?.localConfiguration?.uri?.toString() == uriStr) {
+                currentTrackBoundsUri = uriStr
+                currentTrackBounds = analyzed
+                applyGaplessBoundaryState(exo)
+            }
+            preAnalyzeNextTrackIfPossible(exo)
+        }
+    }
+
+    private fun preAnalyzeNextTrackIfPossible(exo: ExoPlayer) {
+        if (!isGaplessPlaybackEnabled) return
+        val nextIndex = exo.nextMediaItemIndex
+        if (nextIndex == androidx.media3.common.C.INDEX_UNSET || nextIndex !in 0 until exo.mediaItemCount) return
+        val nextUri = exo.getMediaItemAt(nextIndex).localConfiguration?.uri ?: return
+        if (silenceAnalyzer.getCached(nextUri) != null) return
+
+        widgetScope.launch {
+            silenceAnalyzer.analyze(applicationContext, nextUri, PREANALYZE_FALLBACK_DURATION_MS)
+        }
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun applyGaplessBoundaryState(exo: ExoPlayer) {
+        val shouldSkip = GaplessBoundaryPolicy.shouldSkipSilence(
+            gaplessEnabled = isGaplessPlaybackEnabled,
+            positionMs = exo.currentPosition,
+            durationMs = exo.duration,
+            analyzedBounds = currentTrackBounds
+        )
+        if (exo.skipSilenceEnabled != shouldSkip) {
+            exo.skipSilenceEnabled = shouldSkip
+        }
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun updateGaplessMonitorLoop(exo: ExoPlayer) {
+        gaplessMonitorJob?.cancel()
+        gaplessMonitorJob = null
+        if (!isGaplessPlaybackEnabled || !exo.isPlaying) {
+            if (!isGaplessPlaybackEnabled && exo.skipSilenceEnabled) {
+                exo.skipSilenceEnabled = false
+            }
+            return
+        }
+        gaplessMonitorJob = mainScope.launch {
+            while (isActive) {
+                if (player === exo) {
+                    applyGaplessBoundaryState(exo)
+                }
+                delay(GAPLESS_MONITOR_INTERVAL_MS)
+            }
+        }
+    }
+
     override fun onDestroy() {
         isForegroundActive = false
+        gaplessMonitorJob?.cancel()
+        gaplessAnalysisJob?.cancel()
+        mainScope.cancel()
         widgetScope.cancel()
         EqualizerManager.release()
         bitmapLoader?.close()
@@ -518,11 +713,22 @@ class PlaybackService : MediaSessionService() {
         const val ACTION_WIDGET_PLAY_PAUSE = "com.example.musicplayer.action.WIDGET_PLAY_PAUSE"
         const val ACTION_WIDGET_NEXT = "com.example.musicplayer.action.WIDGET_NEXT"
         const val ACTION_WIDGET_PREVIOUS = "com.example.musicplayer.action.WIDGET_PREVIOUS"
+        const val COMMAND_SET_GAPLESS_PLAYBACK = "com.example.musicplayer.command.SET_GAPLESS_PLAYBACK"
+        const val EXTRA_GAPLESS_ENABLED = "gapless_enabled"
         const val EXTRA_INTERNAL_TOKEN = "com.example.musicplayer.extra.INTERNAL_TOKEN"
         const val EXTRA_STARTED_IN_FOREGROUND = "com.example.musicplayer.extra.STARTED_IN_FOREGROUND"
         internal val INTERNAL_FOREGROUND_TOKEN: String = java.util.UUID.randomUUID().toString()
         const val CHANNEL_ID = "musical_playback_channel"
         const val FALLBACK_NOTIFICATION_ID = 1001
+
+        // Parametri SilenceSkippingAudioProcessor calibrati per musica (solo sui bordi dei brani)
+        private const val GAPLESS_MIN_SILENCE_DURATION_US = 350_000L
+        private const val GAPLESS_SILENCE_RETENTION_RATIO = 0.05f
+        private const val GAPLESS_MAX_SILENCE_TO_KEEP_US = 20_000L
+        private const val GAPLESS_MIN_VOLUME_PERCENT = 0
+        private const val GAPLESS_SILENCE_THRESHOLD_LEVEL: Short = 384
+        private const val GAPLESS_MONITOR_INTERVAL_MS = 400L
+        private const val PREANALYZE_FALLBACK_DURATION_MS = 180_000L
 
         internal fun resolveForegroundPromotionStrategy(
             isForegroundActive: Boolean,

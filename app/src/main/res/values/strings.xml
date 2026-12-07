@@ -77,6 +77,8 @@
     <string name="settings_section_playback">Riproduzione &amp; Audio</string>
     <string name="settings_autoplay_title">Riproduzione automatica continua</string>
     <string name="settings_autoplay_desc">Continua a riprodurre brani casuali al termine della coda</string>
+    <string name="settings_gapless_title">Riproduzione senza pause</string>
+    <string name="settings_gapless_desc">Rimuove le pause e i silenzi tra i brani per un ascolto continuo senza tempi morti</string>
     <string name="settings_equalizer_title">Equalizzatore audio</string>
     <string name="settings_equalizer_desc">Regola 5 bande di frequenza, bass boost e virtualizzatore</string>
     <string name="settings_sleep_timer_desc">Interrompi la musica con timer o a fine brano con dissolvenza</string>

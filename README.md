@@ -70,9 +70,9 @@ app/src/main/java/com/example/musicplayer/
 
 ## 📲 Download APK
 
-Per installare subito **MusiCal v0.2.16** su un dispositivo con **Android 16**, scarica l'APK dalla pagina [**Releases**](https://github.com/PublicGiu/MusiCal/releases/tag/v0.2.16):
+Per installare subito **MusiCal v0.3.4** su un dispositivo con **Android 16**, scarica l'APK dalla pagina [**Releases**](https://github.com/PublicGiu/MusiCal/releases/tag/v0.3.4):
 
-👉 **[Scarica MusiCal-v0.2.16.apk](https://github.com/PublicGiu/MusiCal/releases/download/v0.2.16/MusiCal-v0.2.16.apk)**
+👉 **[Scarica MusiCal-v0.3.4.apk](https://github.com/PublicGiu/MusiCal/releases/download/v0.3.4/MusiCal-v0.3.4.apk)**
 
 ---
 

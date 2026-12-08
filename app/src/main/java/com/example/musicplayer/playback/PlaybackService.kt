@@ -721,12 +721,13 @@ class PlaybackService : MediaSessionService() {
         const val CHANNEL_ID = "musical_playback_channel"
         const val FALLBACK_NOTIFICATION_ID = 1001
 
-        // Parametri SilenceSkippingAudioProcessor calibrati per musica (solo sui bordi dei brani)
-        private const val GAPLESS_MIN_SILENCE_DURATION_US = 350_000L
-        private const val GAPLESS_SILENCE_RETENTION_RATIO = 0.05f
-        private const val GAPLESS_MAX_SILENCE_TO_KEEP_US = 20_000L
-        private const val GAPLESS_MIN_VOLUME_PERCENT = 0
-        private const val GAPLESS_SILENCE_THRESHOLD_LEVEL: Short = 384
+        // Parametri SilenceSkippingAudioProcessor calibrati per musica (solo sui bordi dei brani).
+        // Invariante Media3: GAPLESS_MAX_SILENCE_TO_KEEP_US DEVE essere >= GAPLESS_MIN_SILENCE_DURATION_US.
+        internal const val GAPLESS_MIN_SILENCE_DURATION_US = 100_000L
+        internal const val GAPLESS_SILENCE_RETENTION_RATIO = 0.05f
+        internal const val GAPLESS_MAX_SILENCE_TO_KEEP_US = 150_000L
+        internal const val GAPLESS_MIN_VOLUME_PERCENT = 0
+        internal const val GAPLESS_SILENCE_THRESHOLD_LEVEL: Short = 384
         private const val GAPLESS_MONITOR_INTERVAL_MS = 400L
         private const val PREANALYZE_FALLBACK_DURATION_MS = 180_000L
 

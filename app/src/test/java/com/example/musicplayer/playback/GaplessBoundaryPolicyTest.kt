@@ -1,5 +1,9 @@
 package com.example.musicplayer.playback
 
+import androidx.media3.common.C
+import androidx.media3.common.audio.AudioProcessor
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.audio.SilenceSkippingAudioProcessor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -132,6 +136,79 @@ class GaplessBoundaryPolicyTest {
         )
         assertNull(
             TrackSilenceAnalyzer.findLastAudibleOffsetMs(buf, 0, 200, 1000, 1)
+        )
+    }
+
+    @androidx.annotation.OptIn(UnstableApi::class)
+    @Test
+    fun silenceSkippingAudioProcessorWithServiceParamsNeverThrowsAndShortensLongTrailingSilence() {
+        val processor = SilenceSkippingAudioProcessor(
+            PlaybackService.GAPLESS_MIN_SILENCE_DURATION_US,
+            PlaybackService.GAPLESS_SILENCE_RETENTION_RATIO,
+            PlaybackService.GAPLESS_MAX_SILENCE_TO_KEEP_US,
+            PlaybackService.GAPLESS_MIN_VOLUME_PERCENT,
+            PlaybackService.GAPLESS_SILENCE_THRESHOLD_LEVEL
+        )
+        val sampleRate = 44_100
+        val channels = 2
+        val bytesPerFrame = channels * 2
+        processor.configure(AudioProcessor.AudioFormat(sampleRate, channels, C.ENCODING_PCM_16BIT))
+        processor.setEnabled(true)
+        processor.flush()
+
+        var totalOutputBytes = 0L
+
+        fun drainOutput() {
+            while (true) {
+                val out = processor.output
+                if (!out.hasRemaining()) break
+                totalOutputBytes += out.remaining()
+                out.position(out.limit())
+            }
+        }
+
+        fun feedAll(chunk: ByteBuffer) {
+            chunk.clear()
+            while (chunk.hasRemaining()) {
+                processor.queueInput(chunk)
+                drainOutput()
+            }
+        }
+
+        // 1 secondo di musica udibile (ampiezza 4000) in blocchi da 4096 byte
+        val musicChunk = ByteBuffer.allocate(4096).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until 2048) {
+            musicChunk.putShort(4000)
+        }
+        val musicBytes = sampleRate * bytesPerFrame
+        var fedMusic = 0
+        while (fedMusic < musicBytes) {
+            feedAll(musicChunk)
+            fedMusic += 4096
+        }
+
+        val outputAfterMusicBytes = totalOutputBytes
+
+        // 15 secondi di silenzio assoluto a fine brano
+        val silenceChunk = ByteBuffer.allocate(4096).order(ByteOrder.LITTLE_ENDIAN)
+        val silenceBytes = 15 * sampleRate * bytesPerFrame
+        var fedSilence = 0
+        while (fedSilence < silenceBytes) {
+            feedAll(silenceChunk)
+            fedSilence += 4096
+        }
+
+        processor.queueEndOfStream()
+        drainOutput()
+
+        val silenceOutputBytes = totalOutputBytes - outputAfterMusicBytes
+        val silenceOutputMs = (silenceOutputBytes * 1000L) / (sampleRate * bytesPerFrame)
+
+        // I 15 secondi (15.000 ms) di silenzio devono essere compressi a <= 300 ms senza eccezioni
+        assertTrue("Il silenzio residuo (${silenceOutputMs}ms) deve essere <= 300ms", silenceOutputMs <= 300L)
+        assertTrue(
+            "I frame skippati (${processor.skippedFrames}) devono essere > 14 secondi (${14L * sampleRate})",
+            processor.skippedFrames > 14L * sampleRate
         )
     }
 }

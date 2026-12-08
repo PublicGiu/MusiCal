@@ -107,6 +107,7 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -206,12 +207,13 @@ fun FullScreenPlayerSheet(
             listOfNotNull(currentTrack?.album?.takeIf { it.isNotBlank() })
         }
     }
-    val initialCachedArtistInfo = remember(displayArtistName, artistInfoRepository) {
+    val activeLocaleTag = LocalConfiguration.current.locales.toLanguageTags()
+    val initialCachedArtistInfo = remember(displayArtistName, artistInfoRepository, activeLocaleTag) {
         if (displayArtistName.isNotBlank()) {
             artistInfoRepository?.peekCachedArtistInfo(displayArtistName)
         } else null
     }
-    val artistInfoFlow = remember(displayArtistName, artistInfoRepository, effectiveReferenceTracks, effectiveReferenceAlbums) {
+    val artistInfoFlow = remember(displayArtistName, artistInfoRepository, effectiveReferenceTracks, effectiveReferenceAlbums, activeLocaleTag) {
         if (displayArtistName.isNotBlank() && artistInfoRepository != null) {
             artistInfoRepository.getArtistInfoFlow(
                 artistName = displayArtistName,

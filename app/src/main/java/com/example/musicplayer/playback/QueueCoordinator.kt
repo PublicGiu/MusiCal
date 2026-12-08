@@ -1,6 +1,8 @@
 package com.example.musicplayer.playback
 
+import android.content.ContentUris
 import android.net.Uri
+import android.provider.MediaStore
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
@@ -96,6 +98,17 @@ class QueueCoordinator(
         _isShuffleEnabled.value = enabled
     }
 
+    private fun resolveMediaItemUri(item: MediaItem, trackId: Long?): Uri {
+        val localUri = item.localConfiguration?.uri
+        if (localUri != null && localUri != Uri.EMPTY) return localUri
+        val requestUri = item.requestMetadata.mediaUri
+        if (requestUri != null && requestUri != Uri.EMPTY) return requestUri
+        if (trackId != null && trackId > 0L) {
+            return ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, trackId)
+        }
+        return Uri.EMPTY
+    }
+
     fun updateQueueFromController() {
         val controller = getMediaController() ?: return
         val count = controller.mediaItemCount
@@ -111,7 +124,7 @@ class QueueCoordinator(
                 artist = item.mediaMetadata.artist?.toString() ?: "Artista sconosciuto",
                 album = item.mediaMetadata.albumTitle?.toString()?.takeIf { it.isNotBlank() } ?: "Album sconosciuto",
                 duration = 0L,
-                uri = item.requestMetadata.mediaUri ?: Uri.EMPTY,
+                uri = resolveMediaItemUri(item, trackId),
                 albumArtUri = item.mediaMetadata.artworkUri
             )
             queueItems.add(track)
@@ -130,6 +143,11 @@ class QueueCoordinator(
         return MediaItem.Builder()
             .setMediaId(track.id.toString())
             .setUri(track.uri)
+            .setRequestMetadata(
+                MediaItem.RequestMetadata.Builder()
+                    .setMediaUri(track.uri)
+                    .build()
+            )
             .setMediaMetadata(metadataBuilder.build())
             .build()
     }
@@ -913,7 +931,7 @@ class QueueCoordinator(
                 artist = item.mediaMetadata.artist?.toString() ?: "Artista sconosciuto",
                 album = item.mediaMetadata.albumTitle?.toString()?.takeIf { it.isNotBlank() } ?: "Album sconosciuto",
                 duration = 0L,
-                uri = item.requestMetadata.mediaUri ?: Uri.EMPTY,
+                uri = resolveMediaItemUri(item, trackId),
                 albumArtUri = item.mediaMetadata.artworkUri
             )
             val previousTrackId = getCurrentTrack()?.id
@@ -975,7 +993,7 @@ class QueueCoordinator(
                         artist = mItem.mediaMetadata.artist?.toString() ?: "Artista sconosciuto",
                         album = mItem.mediaMetadata.albumTitle?.toString()?.takeIf { it.isNotBlank() } ?: "Album sconosciuto",
                         duration = 0L,
-                        uri = mItem.requestMetadata.mediaUri ?: Uri.EMPTY,
+                        uri = resolveMediaItemUri(mItem, tId),
                         albumArtUri = mItem.mediaMetadata.artworkUri
                     )
                     rebuiltAutoplay.add(resolved)

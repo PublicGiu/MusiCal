@@ -80,9 +80,13 @@ fun TrackListItem(
     onAutoTagClick: ((AudioTrack) -> Unit)? = null,
     onArtistClick: ((String) -> Unit)? = null,
     onAlbumClick: ((AudioTrack) -> Unit)? = null,
-    dragHandle: (@Composable () -> Unit)? = null
+    dragHandle: (@Composable () -> Unit)? = null,
+    longClickEnabled: Boolean = true
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
+    if (!longClickEnabled && menuExpanded) {
+        menuExpanded = false
+    }
     val canViewAlbum = onAlbumClick != null && track.album.isNotBlank()
     val hasOptionsMenu = onAddToQueueClick != null || onAddToFavoritesClick != null || onAddToPlaylistClick != null || onRemoveClick != null || onAutoTagClick != null || onArtistClick != null || canViewAlbum
 
@@ -113,7 +117,7 @@ fun TrackListItem(
             .clip(RoundedCornerShape(12.dp))
             .combinedClickable(
                 onClick = onClick,
-                onLongClick = if (hasOptionsMenu) {
+                onLongClick = if (hasOptionsMenu && longClickEnabled) {
                     { menuExpanded = true }
                 } else {
                     null

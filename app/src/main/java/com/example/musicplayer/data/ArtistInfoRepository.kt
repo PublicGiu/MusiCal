@@ -33,17 +33,19 @@ import kotlin.math.min
  */
 class ArtistInfoRepository(
     private val context: Context,
-    private val client: OkHttpClient = SharedHttpClient.withTimeouts(connectSeconds = 10, readSeconds = 10)
+    private val client: OkHttpClient = SharedHttpClient.withTimeouts(connectSeconds = 10, readSeconds = 10),
+    private val preferredLanguageProvider: (() -> String)? = null
 ) {
 
     private val tag = "ArtistInfoRepository"
     private val memoryCache = ConcurrentHashMap<String, ArtistInfo>()
     private val cacheFile = File(context.filesDir, "artist_cache.json")
     private val atomicFile = AtomicFile(cacheFile)
-    private val artistUpdates = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    private val artistUpdates = MutableSharedFlow<String>(extraBufferCapacity = 16)
 
     companion object {
-        const val CURRENT_DISAMBIGUATION_VERSION = 2
+        const val CURRENT_DISAMBIGUATION_VERSION = 3
+        private const val LANGUAGE_CHANGE_EVENT = "*"
     }
 
     @Volatile
@@ -68,6 +70,9 @@ class ArtistInfoRepository(
      * Restituisce il codice lingua preferito per i contenuti testuali delle biografie ("it" o "en").
      */
     fun getPreferredLanguageCode(): String {
+        preferredLanguageProvider?.invoke()?.let { provided ->
+            return if (provided.equals("it", ignoreCase = true)) "it" else "en"
+        }
         return try {
             val appLang = AppPreferences(context).getAppLanguage()
             if (appLang == AppLanguage.SYSTEM) {
@@ -79,6 +84,14 @@ class ArtistInfoRepository(
         } catch (_: Exception) {
             "it"
         }
+    }
+
+    /**
+     * Notifica ai flussi aperti che la lingua dell'app è cambiata, così le biografie non custom
+     * vengano rivalutate nella nuova lingua selezionata.
+     */
+    fun onLanguageChanged() {
+        artistUpdates.tryEmit(LANGUAGE_CHANGE_EVENT)
     }
 
     private fun cleanArtistName(artistName: String): String {
@@ -97,7 +110,19 @@ class ArtistInfoRepository(
         if (!isCacheLoaded) return null
         val clean = cleanArtistName(artistName)
         if (clean.isBlank()) return null
-        return memoryCache[clean.lowercase(Locale.ROOT)]
+        val cached = memoryCache[clean.lowercase(Locale.ROOT)] ?: return null
+        val preferredLang = getPreferredLanguageCode()
+        return if (!cached.isCustomBio && cached.biography != null && (
+                cached.biographyLang != preferredLang ||
+                isAbruptlyTruncatedBio(cached.biography) ||
+                !isReliableMusicText(cached.biography) ||
+                isSongOrAlbumDescriptionText(cached.biography)
+            )
+        ) {
+            cached.copy(biography = null, source = null, biographyLang = null)
+        } else {
+            cached
+        }
     }
 
     /**
@@ -129,37 +154,47 @@ class ArtistInfoRepository(
             return@flow
         }
 
-        val cached = memoryCache[clean.lowercase()]
+        val cached = memoryCache[clean.lowercase(Locale.ROOT)]
         val hasRefs = referenceTrackTitles.isNotEmpty() || referenceAlbumTitles.isNotEmpty()
+        val preferredLang = getPreferredLanguageCode()
 
         // Verifica se la cache necessita di aggiornamento:
-        // 1. Se la biografia proviene da Wikipedia non verificata o troncata ("...")
-        // 2. Se la biografia o la foto mancano
-        // 3. Se l'entry è stata salvata prima del motore di disambiguazione anti-omonimia e abbiamo brani di riferimento
+        // 1. Biografia non musicale, scheda brano/album, o troncata bruscamente ("...", "…", ":")
+        // 2. Lingua cambiata o biografia salvata in una lingua diversa da quella attuale
+        // 3. Versione disambiguazione anti-omonimia obsoleta o foto mancante
         val isBogusBio = cached?.biography != null &&
             !cached.isCustomBio &&
             (!isReliableMusicText(cached.biography) || isSongOrAlbumDescriptionText(cached.biography))
-        val isOldWikipediaBio = cached?.source == "Wikipedia" && !cached.isCustomBio && cached.disambiguationVersion < CURRENT_DISAMBIGUATION_VERSION
-        val isTruncatedBio = cached?.biography != null && !cached.isCustomBio && cached.biography.endsWith("...")
-        val needsDisambiguationUpgrade = hasRefs &&
-            cached != null &&
+        val isTruncatedBio = cached?.biography != null && !cached.isCustomBio && isAbruptlyTruncatedBio(cached.biography)
+        val isWrongLanguageBio = cached != null && !cached.isCustomBio && (
+            cached.biographyRequestedLang != preferredLang ||
+                (cached.biography != null && cached.biographyLang != preferredLang)
+            )
+        val needsDisambiguationUpgrade = cached != null &&
             cached.disambiguationVersion < CURRENT_DISAMBIGUATION_VERSION &&
-            (!cached.isCustomBio || !cached.isCustomPhoto)
-        val needsBioRefresh = cached == null || isBogusBio || isOldWikipediaBio || isTruncatedBio ||
-            (!cached.isCustomBio && cached.biography.isNullOrBlank() && cached.disambiguationVersion < CURRENT_DISAMBIGUATION_VERSION)
+            (!cached.isCustomBio || (hasRefs && !cached.isCustomPhoto))
+        val needsBioRefresh = cached == null || isBogusBio || isTruncatedBio || isWrongLanguageBio || needsDisambiguationUpgrade
         val needsPhotoRefresh = cached == null || (!cached.isCustomPhoto && cached.photoUrl == null)
 
         if (cached != null) {
-            // Se la biografia era palesemente errata o non musicale, emetti subito la versione depurata
-            if (isBogusBio) {
-                emit(cached.copy(biography = null, source = null))
+            // Se la biografia era palesemente errata, troncata o nella lingua sbagliata, emetti subito la versione pulita
+            if (isBogusBio || isWrongLanguageBio || isTruncatedBio) {
+                emit(cached.copy(biography = null, source = null, biographyLang = null))
             } else {
                 emit(cached)
             }
 
-            if (!forceRefresh && !needsBioRefresh && !needsPhotoRefresh && !needsDisambiguationUpgrade) {
-                artistUpdates.filter { it.equals(clean, ignoreCase = true) }.collect {
-                    memoryCache[clean.lowercase()]?.let { emit(it) }
+            if (!forceRefresh && !needsBioRefresh && !needsPhotoRefresh) {
+                artistUpdates.filter { it == LANGUAGE_CHANGE_EVENT || it.equals(clean, ignoreCase = true) }.collect { event ->
+                    val keyNow = clean.lowercase(Locale.ROOT)
+                    if (event == LANGUAGE_CHANGE_EVENT) {
+                        val refreshed = fetchArtistInfoRemote(clean, referenceTrackTitles, referenceAlbumTitles)
+                        val mergedNow = mergeFetchedIntoCache(keyNow, refreshed)
+                        saveCacheToDisk()
+                        emit(mergedNow)
+                    } else {
+                        memoryCache[keyNow]?.let { emit(it) }
+                    }
                 }
                 return@flow
             }
@@ -171,8 +206,15 @@ class ArtistInfoRepository(
         saveCacheToDisk()
         emit(merged)
 
-        artistUpdates.filter { it.equals(clean, ignoreCase = true) }.collect {
-            memoryCache[key]?.let { emit(it) }
+        artistUpdates.filter { it == LANGUAGE_CHANGE_EVENT || it.equals(clean, ignoreCase = true) }.collect { event ->
+            if (event == LANGUAGE_CHANGE_EVENT) {
+                val refreshed = fetchArtistInfoRemote(clean, referenceTrackTitles, referenceAlbumTitles)
+                val mergedNow = mergeFetchedIntoCache(key, refreshed)
+                saveCacheToDisk()
+                emit(mergedNow)
+            } else {
+                memoryCache[key]?.let { emit(it) }
+            }
         }
     }.flowOn(Dispatchers.IO)
 
@@ -191,7 +233,9 @@ class ArtistInfoRepository(
                     isCustomPhoto = current.isCustomPhoto,
                     biography = if (current.isCustomBio) current.biography else fetched.biography,
                     source = if (current.isCustomBio) current.source else fetched.source,
-                    isCustomBio = current.isCustomBio
+                    isCustomBio = current.isCustomBio,
+                    biographyLang = if (current.isCustomBio) current.biographyLang else fetched.biographyLang,
+                    biographyRequestedLang = if (current.isCustomBio) current.biographyRequestedLang else fetched.biographyRequestedLang
                 )
             }
         } ?: fetched
@@ -211,22 +255,24 @@ class ArtistInfoRepository(
         val clean = cleanArtistName(artistName)
         if (clean.isBlank()) return@withContext ArtistInfo(name = artistName)
 
-        val cached = memoryCache[clean.lowercase()]
+        val cached = memoryCache[clean.lowercase(Locale.ROOT)]
         val hasRefs = referenceTrackTitles.isNotEmpty() || referenceAlbumTitles.isNotEmpty()
+        val preferredLang = getPreferredLanguageCode()
         val isBogusBio = cached?.biography != null &&
             !cached.isCustomBio &&
             (!isReliableMusicText(cached.biography) || isSongOrAlbumDescriptionText(cached.biography))
-        val isOldWikipediaBio = cached?.source == "Wikipedia" && !cached.isCustomBio && cached.disambiguationVersion < CURRENT_DISAMBIGUATION_VERSION
-        val isTruncatedBio = cached?.biography != null && !cached.isCustomBio && cached.biography.endsWith("...")
-        val needsDisambiguationUpgrade = hasRefs &&
-            cached != null &&
+        val isTruncatedBio = cached?.biography != null && !cached.isCustomBio && isAbruptlyTruncatedBio(cached.biography)
+        val isWrongLanguageBio = cached != null && !cached.isCustomBio && (
+            cached.biographyRequestedLang != preferredLang ||
+                (cached.biography != null && cached.biographyLang != preferredLang)
+            )
+        val needsDisambiguationUpgrade = cached != null &&
             cached.disambiguationVersion < CURRENT_DISAMBIGUATION_VERSION &&
-            (!cached.isCustomBio || !cached.isCustomPhoto)
-        val needsBioRefresh = cached == null || isBogusBio || isOldWikipediaBio || isTruncatedBio ||
-            (!cached.isCustomBio && cached.biography.isNullOrBlank() && cached.disambiguationVersion < CURRENT_DISAMBIGUATION_VERSION)
+            (!cached.isCustomBio || (hasRefs && !cached.isCustomPhoto))
+        val needsBioRefresh = cached == null || isBogusBio || isTruncatedBio || isWrongLanguageBio || needsDisambiguationUpgrade
         val needsPhotoRefresh = cached == null || (!cached.isCustomPhoto && cached.photoUrl == null)
 
-        if (cached != null && !forceRefresh && !needsBioRefresh && !needsPhotoRefresh && !needsDisambiguationUpgrade) {
+        if (cached != null && !forceRefresh && !needsBioRefresh && !needsPhotoRefresh) {
             return@withContext cached
         }
 
@@ -416,30 +462,27 @@ class ArtistInfoRepository(
         val clean = cleanArtistName(artistName)
 
         var wikiResponse: JSONObject? = null
+        var matchedLang: String? = null
+        val preferredLang = getPreferredLanguageCode()
+        val orderedLangs = if (preferredLang == "en") listOf("en", "it") else listOf("it", "en")
 
-        // 1. Prova prima con il titolo esatto del query su Wikipedia IT
+        // 1. Prova prima con il titolo esatto della query nella lingua preferita
         val wikiTitle = cleanQuery.replace(' ', '_')
         val encodedWiki = URLEncoder.encode(wikiTitle, "UTF-8")
-        val itWikiUrl = "https://it.wikipedia.org/api/rest_v1/page/summary/$encodedWiki"
-        var candidateResp = executeGet(itWikiUrl)
-        if (candidateResp != null && isReliableMusicWikipediaPage(candidateResp, cleanQuery, "it")) {
-            wikiResponse = candidateResp
-        }
-
-        // Se non trovato su IT, prova su EN
-        if (wikiResponse == null) {
-            val enWikiUrl = "https://en.wikipedia.org/api/rest_v1/page/summary/$encodedWiki"
-            candidateResp = executeGet(enWikiUrl)
-            if (candidateResp != null && isReliableMusicWikipediaPage(candidateResp, cleanQuery, "en")) {
+        for (lang in orderedLangs) {
+            val domain = if (lang == "it") "it.wikipedia.org" else "en.wikipedia.org"
+            val candidateResp = executeGet("https://$domain/api/rest_v1/page/summary/$encodedWiki")
+            if (candidateResp != null && isReliableMusicWikipediaPage(candidateResp, cleanQuery, lang)) {
                 wikiResponse = candidateResp
+                matchedLang = lang
+                break
             }
         }
 
-        // 2. Se non trova la pagina diretta o non era affidabile, usa OpenSearch
+        // 2. Se non trova la pagina diretta o non era affidabile, usa OpenSearch partendo dalla lingua preferita
         if (wikiResponse == null) {
-            val searchDomains = listOf("it.wikipedia.org", "en.wikipedia.org")
-            for (domain in searchDomains) {
-                val lang = if (domain.startsWith("it")) "it" else "en"
+            for (lang in orderedLangs) {
+                val domain = if (lang == "it") "it.wikipedia.org" else "en.wikipedia.org"
                 try {
                     val openSearchUrl = "https://$domain/w/api.php?action=opensearch&search=${URLEncoder.encode(cleanQuery, "UTF-8")}&limit=6&namespace=0&format=json"
                     val searchReq = Request.Builder()
@@ -461,6 +504,7 @@ class ArtistInfoRepository(
                                                 val candResp = executeGet("https://$domain/api/rest_v1/page/summary/$candEncoded")
                                                 if (candResp != null && isReliableMusicWikipediaPage(candResp, cleanQuery, lang)) {
                                                     wikiResponse = candResp
+                                                    matchedLang = lang
                                                     break
                                                 }
                                             }
@@ -477,16 +521,20 @@ class ArtistInfoRepository(
 
         val extract = wikiResponse?.optString("extract")?.trim()
         if (!extract.isNullOrBlank()) {
-            val existing = memoryCache[clean.lowercase()] ?: ArtistInfo(name = clean)
+            val cleanedExtract = limitBiographyLength(extract)
+            if (cleanedExtract.isBlank()) return@withContext null
+            val existing = memoryCache[clean.lowercase(Locale.ROOT)] ?: ArtistInfo(name = clean)
             val updated = existing.copy(
-                biography = limitBiographyLength(extract),
+                biography = cleanedExtract,
                 source = "Wikipedia",
                 isCustomBio = true,
-                lastUpdated = System.currentTimeMillis()
+                lastUpdated = System.currentTimeMillis(),
+                biographyLang = detectBiographyLanguage(cleanedExtract) ?: matchedLang,
+                biographyRequestedLang = preferredLang
             )
-            memoryCache[clean.lowercase()] = updated
+            memoryCache[clean.lowercase(Locale.ROOT)] = updated
             saveCacheToDisk()
-            artistUpdates.emit(clean.lowercase())
+            artistUpdates.emit(clean.lowercase(Locale.ROOT))
             updated
         } else {
             null
@@ -496,7 +544,8 @@ class ArtistInfoRepository(
     private data class DeezerResolvedProfile(
         val photoUrl: String? = null,
         val catalogTracks: List<String> = emptyList(),
-        val catalogAlbums: List<String> = emptyList()
+        val catalogAlbums: List<String> = emptyList(),
+        val isVerifiedMatch: Boolean = false
     )
 
     private data class VerifiedBioCandidate(
@@ -525,6 +574,7 @@ class ArtistInfoRepository(
     ): DeezerResolvedProfile {
         var resolvedArtistId: Long? = null
         var photoUrl: String? = null
+        var isVerifiedMatch = false
 
         // 1. Disambiguazione primaria tramite ricerca "track + artist" sui brani locali
         if (localTrackRefs.isNotEmpty()) {
@@ -590,11 +640,14 @@ class ArtistInfoRepository(
 
             resolvedArtistId = candidateVotes.maxByOrNull { it.value }?.key
             if (resolvedArtistId != null) {
+                isVerifiedMatch = true
                 photoUrl = candidatePhotos[resolvedArtistId]
             }
         }
 
-        // 2. Fallback: search/artist con verifica incrociata sui brani in caso di più omonimi
+        // 2. Fallback: search/artist con verifica incrociata sui brani in caso di omonimi.
+        // Quando abbiamo brani locali, accettiamo un candidato Deezer SOLO se almeno un brano
+        // locale coincide con le sue top tracks (mai selezionare alla cieca un omonimo più famoso).
         if (resolvedArtistId == null) {
             try {
                 val encodedQuery = URLEncoder.encode(cleanName, "UTF-8")
@@ -612,7 +665,7 @@ class ArtistInfoRepository(
                     }
 
                     val candidatesToInspect = exactMatches.ifEmpty { allMatches }
-                    if (localTrackRefs.isNotEmpty() && candidatesToInspect.size > 1) {
+                    if (localTrackRefs.isNotEmpty()) {
                         var bestId: Long? = null
                         var bestHits = 0
                         var bestObj: JSONObject? = null
@@ -631,13 +684,11 @@ class ArtistInfoRepository(
 
                         if (bestId != null && bestHits > 0) {
                             resolvedArtistId = bestId
+                            isVerifiedMatch = true
                             photoUrl = extractDeezerPicture(bestObj)
-                        } else if (exactMatches.size == 1) {
-                            resolvedArtistId = exactMatches.first().optLong("id", 0L).takeIf { it > 0L }
-                            photoUrl = extractDeezerPicture(exactMatches.first())
                         }
-                        // Se ci sono più omonimi esatti ma nessuno corrisponde ai brani locali,
-                        // non selezioniamo alla cieca la foto dell'omonimo sbagliato.
+                        // Se nessun candidato corrisponde ai brani locali, non selezioniamo alla cieca
+                        // l'omonimo famoso su Deezer (evita sia foto errate sia contaminazione catalogo).
                     } else {
                         val target = exactMatches.firstOrNull() ?: allMatches.firstOrNull()
                         if (target != null) {
@@ -659,14 +710,17 @@ class ArtistInfoRepository(
                 val artistJson = executeGet("https://api.deezer.com/artist/$resolvedArtistId")
                 photoUrl = extractDeezerPicture(artistJson)
             }
-            catalogTracks = fetchDeezerArtistTopTracks(resolvedArtistId)
-            catalogAlbums = fetchDeezerArtistAlbums(resolvedArtistId)
+            if (isVerifiedMatch) {
+                catalogTracks = fetchDeezerArtistTopTracks(resolvedArtistId)
+                catalogAlbums = fetchDeezerArtistAlbums(resolvedArtistId)
+            }
         }
 
         return DeezerResolvedProfile(
             photoUrl = photoUrl,
             catalogTracks = catalogTracks,
-            catalogAlbums = catalogAlbums
+            catalogAlbums = catalogAlbums,
+            isVerifiedMatch = isVerifiedMatch
         )
     }
 
@@ -810,9 +864,9 @@ class ArtistInfoRepository(
         }
 
         val best = evaluated.maxByOrNull { it.score } ?: return null
-        // Se abbiamo brani/album di riferimento ma il candidato ha una biografia estesa con 0 match
-        // (punteggio penalizzato < 0), lo scartiamo per evitare di mostrare un omonimo sbagliato.
-        if (hasRefs && best.catalogMatches == 0 && best.score < 0) {
+        // Se abbiamo brani/album di riferimento ma il candidato non cita alcun brano/album dell'artista
+        // (0 match), lo scartiamo categoricamente per evitare di mostrare un omonimo sbagliato.
+        if (hasRefs && best.catalogMatches == 0) {
             return null
         }
         return best
@@ -955,15 +1009,25 @@ class ArtistInfoRepository(
         }
 
         val mentions = countCatalogMentionsInText(fullText, trackRefs, albumRefs)
-
-        var score = (mentions.trackMatches * 60) + (mentions.albumMatches * 45) + (if (exactTitleMatch) 15 else 0)
         val hasRefs = trackRefs.isNotEmpty() || albumRefs.isNotEmpty()
-        if (hasRefs && mentions.total == 0 && fullText.length >= 500) {
-            score -= 100
+        // Quando abbiamo brani/album di riferimento, richiediamo almeno 1 riscontro certo nel testo
+        // dell'articolo (anche per stub brevi < 500 char) per evitare di accettare un omonimo.
+        if (hasRefs && mentions.total == 0) {
+            return null
         }
 
+        val limitedBio = limitBiographyLength(cleanBioText)
+        if (limitedBio.isBlank()) return null
+
+        val detectedLang = detectBiographyLanguage(limitedBio)
+        if (detectedLang != null && !detectedLang.equals(lang, ignoreCase = true)) {
+            return null
+        }
+
+        val score = (mentions.trackMatches * 60) + (mentions.albumMatches * 45) + (if (exactTitleMatch) 15 else 0)
+
         return VerifiedBioCandidate(
-            biography = limitBiographyLength(cleanBioText),
+            biography = limitedBio,
             source = "Wikipedia",
             lang = lang,
             catalogMatches = mentions.total,
@@ -1012,12 +1076,19 @@ class ArtistInfoRepository(
                     if (isSongOrAlbumDescriptionText(selectedText)) {
                         return LastFmFetchResult(candidate = null, rejectedAsHomonym = true)
                     }
+                    val limitedBio = limitBiographyLength(selectedText)
+                    if (limitedBio.isBlank()) return LastFmFetchResult()
+                    val actualLang = detectBiographyLanguage(limitedBio)
+                    if (actualLang == null || !actualLang.equals(lang, ignoreCase = true)) {
+                        // Last.fm restituisce spesso inglese su richieste lang=it (o testo incerto): scarta
+                        return LastFmFetchResult()
+                    }
                     val mentions = countCatalogMentionsInText(selectedText, trackRefs, albumRefs)
                     return LastFmFetchResult(
                         candidate = VerifiedBioCandidate(
-                            biography = limitBiographyLength(selectedText),
+                            biography = limitedBio,
                             source = "Last.fm",
-                            lang = lang,
+                            lang = actualLang,
                             catalogMatches = mentions.total,
                             topTrackOverlap = 0,
                             score = mentions.trackMatches * 60 + mentions.albumMatches * 45 + 25
@@ -1028,43 +1099,43 @@ class ArtistInfoRepository(
                     if (isSongOrAlbumDescriptionText(cleanedBio)) {
                         return LastFmFetchResult(candidate = null, rejectedAsHomonym = true)
                     }
-                    val mentions = countCatalogMentionsInText(cleanedBio, trackRefs, albumRefs)
-                    if (mentions.total > 0) {
-                        return LastFmFetchResult(
-                            candidate = VerifiedBioCandidate(
-                                biography = limitBiographyLength(cleanedBio),
-                                source = "Last.fm",
-                                lang = lang,
-                                catalogMatches = mentions.total,
-                                topTrackOverlap = 0,
-                                score = mentions.trackMatches * 60 + mentions.albumMatches * 45 + 20
-                            )
-                        )
+                    val limitedBio = limitBiographyLength(cleanedBio)
+                    if (limitedBio.isBlank()) return LastFmFetchResult()
+                    val actualLang = detectBiographyLanguage(limitedBio)
+                    if (actualLang == null || !actualLang.equals(lang, ignoreCase = true)) {
+                        // Lingua reale non corrispondente alla lingua richiesta: scarta (nessun fallback cross-lingua)
+                        return LastFmFetchResult()
                     }
 
-                    // Se la bio non cita brani nel testo ma abbiamo brani di riferimento, verifichiamo le top tracks su Last.fm
+                    val mentions = countCatalogMentionsInText(cleanedBio, trackRefs, albumRefs)
                     var topTrackOverlap = 0
                     if (hasRefs && trackRefs.isNotEmpty()) {
                         val lastFmTopTracks = fetchLastFmTopTrackTitles(artistName)
                         if (lastFmTopTracks.isNotEmpty()) {
                             topTrackOverlap = countTrackOverlap(trackRefs, lastFmTopTracks)
-                            if (topTrackOverlap == 0) {
-                                // Il profilo Last.fm ha brani popolari noti che NON coincidono minimamente
-                                // con i brani locali/Deezer: profilo omonimo errato.
+                            if (topTrackOverlap == 0 && mentions.total < 2) {
+                                // Il profilo Last.fm ha brani popolari noti che NON coincidono con i brani
+                                // locali/Deezer e la bio non cita almeno 2 opere distinte: profilo omonimo errato.
                                 return LastFmFetchResult(candidate = null, rejectedAsHomonym = true)
                             }
                         }
                     }
 
-                    val baseScore = if (topTrackOverlap > 0) topTrackOverlap * 15 else 5
+                    // Se abbiamo riferimenti locali ma né la bio né le topTracks confermano l'artista,
+                    // scartiamo per non rischiare di mostrare un omonimo.
+                    if (hasRefs && mentions.total == 0 && topTrackOverlap == 0) {
+                        return LastFmFetchResult(candidate = null, rejectedAsHomonym = true)
+                    }
+
+                    val score = (mentions.trackMatches * 60) + (mentions.albumMatches * 45) + (topTrackOverlap * 15) + 20
                     return LastFmFetchResult(
                         candidate = VerifiedBioCandidate(
-                            biography = limitBiographyLength(cleanedBio),
+                            biography = limitedBio,
                             source = "Last.fm",
-                            lang = lang,
-                            catalogMatches = 0,
+                            lang = actualLang,
+                            catalogMatches = mentions.total,
                             topTrackOverlap = topTrackOverlap,
-                            score = baseScore
+                            score = score
                         )
                     )
                 }
@@ -1106,12 +1177,13 @@ class ArtistInfoRepository(
         referenceTrackTitles: List<String> = emptyList(),
         referenceAlbumTitles: List<String> = emptyList()
     ): ArtistInfo = withContext(Dispatchers.IO) {
-        val existing = memoryCache[cleanName.lowercase()]
+        val existing = memoryCache[cleanName.lowercase(Locale.ROOT)]
         val isCustomPhoto = existing?.isCustomPhoto == true
         val isCustomBio = existing?.isCustomBio == true
         var photoUrl: String? = existing?.photoUrl.takeIf { isCustomPhoto }
         var biography: String? = existing?.biography.takeIf { isCustomBio }
-        var sourceLabel = if (isCustomBio) (existing?.source ?: "Personalizzata") else "Deezer / Last.fm"
+        var sourceLabel: String? = if (isCustomBio) (existing?.source ?: "Personalizzata") else null
+        var biographyLang: String? = if (isCustomBio) existing?.biographyLang else null
 
         val localTrackRefs = prepareReferenceTracks(referenceTrackTitles, cleanName)
         val localAlbumRefs = prepareReferenceAlbums(referenceAlbumTitles)
@@ -1125,58 +1197,59 @@ class ArtistInfoRepository(
             }
         }
 
-        val allTrackRefs = (localTrackRefs + deezerProfile.catalogTracks)
+        // Espande i riferimenti con il catalogo Deezer SOLO se il profilo Deezer è stato verificato
+        // sui brani locali (evita che un omonimo famoso su Deezer contamini allTrackRefs/allAlbumRefs).
+        val verifiedDeezerTracks = if (deezerProfile.isVerifiedMatch) deezerProfile.catalogTracks else emptyList()
+        val verifiedDeezerAlbums = if (deezerProfile.isVerifiedMatch) deezerProfile.catalogAlbums else emptyList()
+
+        val allTrackRefs = (localTrackRefs + verifiedDeezerTracks)
             .distinctBy { QuerySanitizer.simplifyForComparison(it) }
-        val allAlbumRefs = (localAlbumRefs + deezerProfile.catalogAlbums)
+        val allAlbumRefs = (localAlbumRefs + verifiedDeezerAlbums)
             .distinctBy { QuerySanitizer.simplifyForComparison(it) }
         val hasCatalogRefs = allTrackRefs.isNotEmpty() || allAlbumRefs.isNotEmpty()
 
-        // 2. Recupero Biografia verificata anti-omonimia
+        // 2. Recupero Biografia verificata esclusivamente nella lingua scelta (nessun fallback cross-lingua
+        // né accettazione di omonimi non verificati: se non certa al 100%, rimane vuota).
         val preferredLang = getPreferredLanguageCode()
         if (!isCustomBio && biography == null) {
             val candidates = mutableListOf<VerifiedBioCandidate>()
 
-            // A. Last.fm nella lingua preferita
+            // A. Last.fm nella lingua preferita (verificando la lingua reale del testo restituito)
             val lastFmPrimary = fetchVerifiedLastFmBio(cleanName, preferredLang, allTrackRefs, allAlbumRefs)
-            lastFmPrimary.candidate?.let { candidates.add(it) }
+            lastFmPrimary.candidate
+                ?.takeIf { it.lang.equals(preferredLang, ignoreCase = true) }
+                ?.let { candidates.add(it) }
 
-            val hasStrongPrimaryLastFm = lastFmPrimary.candidate != null && lastFmPrimary.candidate.catalogMatches > 0
+            val hasStrongPrimaryLastFm = candidates.any { it.catalogMatches > 0 }
 
-            // B. Se Last.fm primario non cita direttamente i brani/album o è stato scartato per omonimia,
-            // interroghiamo Wikipedia (nella lingua preferita) e i fallback EN
+            // B. Wikipedia esclusivamente nella lingua preferita (se Last.fm non ha già fornito una bio
+            // forte nella lingua richiesta o è stato scartato)
             if (!hasStrongPrimaryLastFm) {
-                if (preferredLang == "it") {
-                    fetchWikipediaSummary(cleanName, "it", allTrackRefs, allAlbumRefs)?.let { candidates.add(it) }
-                }
-
-                val hasStrongWikiIt = candidates.any { it.catalogMatches > 0 }
-                if (!hasStrongWikiIt && preferredLang != "en") {
-                    val lastFmEn = fetchVerifiedLastFmBio(cleanName, "en", allTrackRefs, allAlbumRefs)
-                    lastFmEn.candidate?.let { candidates.add(it) }
-                }
-
-                if (candidates.none { it.catalogMatches > 0 }) {
-                    fetchWikipediaSummary(cleanName, "en", allTrackRefs, allAlbumRefs)?.let { candidates.add(it) }
-                }
+                fetchWikipediaSummary(cleanName, preferredLang, allTrackRefs, allAlbumRefs)
+                    ?.takeIf { it.lang.equals(preferredLang, ignoreCase = true) }
+                    ?.let { candidates.add(it) }
             }
 
-            // Selezione del miglior candidato verificato:
-            // 1) Chi cita esplicitamente i brani/album dell'artista (catalogMatches > 0)
-            // 2) Altrimenti chi ha corrispondenza nelle topTracks di Last.fm (topTrackOverlap > 0)
-            // 3) Altrimenti, solo se non abbiamo segnalazioni di omonimia, il miglior fallback compatibile
+            // Selezione del miglior candidato:
+            // - Lingua reale OBBLIGATORIAMENTE uguale a preferredLang
+            // - Se abbiamo riferimenti locali, OBBLIGATORIAMENTE verificato (catalogMatches > 0 o topTrackOverlap > 0)
             val bestBio = candidates
+                .filter { cand ->
+                    cand.lang.equals(preferredLang, ignoreCase = true) &&
+                        (!hasCatalogRefs || cand.catalogMatches > 0 || cand.topTrackOverlap > 0)
+                }
                 .sortedWith(
                     compareByDescending<VerifiedBioCandidate> { it.catalogMatches > 0 }
                         .thenByDescending { it.topTrackOverlap > 0 }
-                        .thenByDescending { it.lang == preferredLang }
                         .thenByDescending { it.score }
-                        .thenByDescending { it.source == "Last.fm" }
+                        .thenByDescending { it.source == "Wikipedia" }
                 )
                 .firstOrNull()
 
             if (bestBio != null) {
                 biography = bestBio.biography
                 sourceLabel = bestBio.source
+                biographyLang = bestBio.lang
                 if (!isCustomPhoto && photoUrl == null && !bestBio.photoUrl.isNullOrBlank()) {
                     photoUrl = bestBio.photoUrl
                 }
@@ -1190,7 +1263,7 @@ class ArtistInfoRepository(
             } catch (_: Exception) {}
         }
 
-        val disambigVer = if (hasCatalogRefs) CURRENT_DISAMBIGUATION_VERSION else (existing?.disambiguationVersion ?: 0)
+        val disambigVer = CURRENT_DISAMBIGUATION_VERSION
         ArtistInfo(
             name = cleanName,
             photoUrl = photoUrl,
@@ -1199,7 +1272,9 @@ class ArtistInfoRepository(
             isCustomPhoto = isCustomPhoto,
             isCustomBio = isCustomBio,
             lastUpdated = System.currentTimeMillis(),
-            disambiguationVersion = disambigVer
+            disambiguationVersion = disambigVer,
+            biographyLang = biographyLang,
+            biographyRequestedLang = if (isCustomBio) existing?.biographyRequestedLang else preferredLang
         )
     }
 
@@ -1242,9 +1317,11 @@ class ArtistInfoRepository(
                                 isCustomPhoto = obj.optBoolean("isCustomPhoto", false),
                                 isCustomBio = obj.optBoolean("isCustomBio", false),
                                 lastUpdated = obj.optLong("lastUpdated", System.currentTimeMillis()),
-                                disambiguationVersion = obj.optInt("disambiguationVersion", 0)
+                                disambiguationVersion = obj.optInt("disambiguationVersion", 0),
+                                biographyLang = obj.optString("biographyLang").takeIf { it.isNotBlank() },
+                                biographyRequestedLang = obj.optString("biographyRequestedLang").takeIf { it.isNotBlank() }
                             )
-                            memoryCache[key.lowercase()] = info
+                            memoryCache[key.lowercase(Locale.ROOT)] = info
                         }
                     }
                 }
@@ -1268,6 +1345,8 @@ class ArtistInfoRepository(
                 if (info.isCustomBio) obj.put("isCustomBio", true)
                 obj.put("lastUpdated", info.lastUpdated)
                 if (info.disambiguationVersion > 0) obj.put("disambiguationVersion", info.disambiguationVersion)
+                info.biographyLang?.let { obj.put("biographyLang", it) }
+                info.biographyRequestedLang?.let { obj.put("biographyRequestedLang", it) }
                 root.put(key, obj)
             }
 
@@ -1279,22 +1358,202 @@ class ArtistInfoRepository(
     }
 }
 
+private val BIO_WORD_REGEX = Regex("""[\p{L}']+""")
+
+private val ITALIAN_BIO_STOPWORDS = setOf(
+    "è", "sono", "stato", "stata", "stati", "state", "degli", "della", "dello", "delle",
+    "nella", "nello", "nelle", "nel", "nei", "sul", "sulla", "sullo", "sulle", "sui",
+    "con", "che", "dal", "dalla", "dallo", "dalle", "dai", "per", "come", "anche",
+    "tra", "fra", "suo", "sua", "suoi", "sue", "loro", "questo", "questa", "questi",
+    "cantante", "cantautore", "cantautrice", "gruppo", "musicale", "italiano", "italiana",
+    "statunitense", "britannico", "britannica", "pubblicato", "pubblica", "carriera",
+    "nato", "nata", "noto", "nota", "pseudonimo", "singolo", "singoli", "brano", "brani",
+    "canzone", "canzoni", "etichetta", "discografica", "classifica", "esordio", "debutto"
+)
+
+private val ENGLISH_BIO_STOPWORDS = setOf(
+    "the", "and", "was", "were", "is", "are", "with", "from", "their", "his", "her",
+    "they", "that", "which", "for", "has", "have", "had", "been", "born", "known",
+    "released", "release", "career", "singer", "songwriter", "musician", "american",
+    "british", "canadian", "italian", "band", "formed", "studio", "debut", "best",
+    "who", "whose", "into", "after", "before", "under", "during", "through", "while",
+    "first", "second", "third", "single", "singles", "song", "songs", "record", "label"
+)
+
+/**
+ * Rileva in modo deterministico se una biografia è scritta in italiano ("it") o in inglese ("en").
+ * Restituisce `null` se il testo è troppo breve o ambiguo per determinare con sicurezza la lingua.
+ */
+fun detectBiographyLanguage(text: String?): String? {
+    if (text.isNullOrBlank()) return null
+    val tokens = BIO_WORD_REGEX.findAll(text.lowercase(Locale.ROOT)).map { it.value }.toList()
+    if (tokens.size < 4) return null
+
+    var itScore = 0
+    var enScore = 0
+    for (token in tokens) {
+        if (token in ITALIAN_BIO_STOPWORDS) itScore++
+        if (token in ENGLISH_BIO_STOPWORDS) enScore++
+        // Presenza di apostrofi tipicamente italiani (dell', nell', sull', all', l', un')
+        if (token.startsWith("dell'") || token.startsWith("nell'") || token.startsWith("sull'") ||
+            token.startsWith("all'") || token.startsWith("l'") || token.startsWith("un'")
+        ) {
+            itScore++
+        }
+    }
+
+    return when {
+        itScore >= 2 && itScore > enScore * 1.35 -> "it"
+        enScore >= 2 && enScore > itScore * 1.35 -> "en"
+        else -> null
+    }
+}
+
+private val NON_SENTENCE_END_ABBREVIATIONS = setOf(
+    "feat", "ft", "es", "ecc", "etc", "dr", "mr", "mrs", "ms", "jr", "sr", "st",
+    "vol", "nr", "no", "pag", "pp", "ca", "inc", "ltd", "co", "vs", "al", "approx",
+    "prof", "rev", "gen", "col", "sgt", "capt", "fig", "op", "cit", "ss", "cfr"
+)
+
+private val CLOSING_SENTENCE_CHARS = setOf('"', '\'', '”', '’', '»', ')', ']')
+
+/**
+ * Verifica se il segno di punteggiatura all'indice [punctIndex] rappresenta una reale chiusura di frase
+ * e non un'abbreviazione (es. "feat.", "es.", "Dr.", "S.r.l.", "J. Cole") né un'ellissi ("...").
+ */
+private fun isRealSentenceEnd(text: String, punctIndex: Int): Boolean {
+    if (punctIndex < 0 || punctIndex >= text.length) return false
+    val ch = text[punctIndex]
+    if (ch != '.' && ch != '!' && ch != '?') return false
+
+    if (ch == '.') {
+        // Esclude ellissi (".." o "...")
+        if ((punctIndex > 0 && text[punctIndex - 1] == '.') ||
+            (punctIndex + 1 < text.length && text[punctIndex + 1] == '.')
+        ) {
+            return false
+        }
+        // Esclude decimali / domini / sigle interne (es. "3.5", "Last.fm", "S.r.l.")
+        if (punctIndex + 1 < text.length && text[punctIndex + 1].isLetterOrDigit()) {
+            return false
+        }
+        // Esamina il token immediatamente precedente al punto
+        var start = punctIndex - 1
+        while (start >= 0 && text[start].isLetter()) {
+            start--
+        }
+        val prevWord = text.substring(start + 1, punctIndex)
+        if (prevWord.length == 1) {
+            // Iniziale puntata (es. "J. Cole", "W. A. Mozart", "S.r.l.")
+            return false
+        }
+        if (prevWord.lowercase(Locale.ROOT) in NON_SENTENCE_END_ABBREVIATIONS) {
+            return false
+        }
+    }
+
+    // Dopo eventuali virgolette/parentesi di chiusura deve esserci fine stringa o whitespace
+    var nextIdx = punctIndex + 1
+    while (nextIdx < text.length && text[nextIdx] in CLOSING_SENTENCE_CHARS) {
+        nextIdx++
+    }
+    return nextIdx >= text.length || text[nextIdx].isWhitespace()
+}
+
+/**
+ * Restituisce gli indici finali (inclusivi di eventuali virgolette/parentesi di chiusura)
+ * di tutte le frasi realmente complete nel testo.
+ */
+private fun findRealSentenceEndIndices(text: String): List<Int> {
+    val indices = mutableListOf<Int>()
+    for (i in text.indices) {
+        if (isRealSentenceEnd(text, i)) {
+            var endIdx = i
+            while (endIdx + 1 < text.length && text[endIdx + 1] in CLOSING_SENTENCE_CHARS) {
+                endIdx++
+            }
+            indices.add(endIdx)
+        }
+    }
+    return indices
+}
+
+/**
+ * Verifica se il testo termina con una frase sintatticamente conclusa (non con "...", "…", ":" o parola tronca).
+ */
+fun isAbruptlyTruncatedBio(text: String): Boolean {
+    val trimmed = text.trim()
+    if (trimmed.isBlank()) return false
+    if (trimmed.endsWith("...") || trimmed.endsWith("…") || trimmed.endsWith(":")) return true
+    var lastMeaningful = trimmed.length - 1
+    while (lastMeaningful >= 0 && trimmed[lastMeaningful] in CLOSING_SENTENCE_CHARS) {
+        lastMeaningful--
+    }
+    if (lastMeaningful < 0) return true
+    return !isRealSentenceEnd(trimmed, lastMeaningful)
+}
+
+/**
+ * Tronca un testo all'ultima frase realmente conclusa entro [maxChars] caratteri,
+ * ignorando abbreviazioni comuni e rimuovendo eventuali code incomplete.
+ */
+fun trimToCompleteSentence(text: String, maxChars: Int = Int.MAX_VALUE): String {
+    val trimmed = text.trim()
+    if (trimmed.isBlank()) return ""
+    val limit = min(trimmed.length, maxChars)
+    val sentenceEnds = findRealSentenceEndIndices(trimmed)
+    val bestEnd = sentenceEnds.lastOrNull { it + 1 <= limit } ?: return ""
+    return trimmed.substring(0, bestEnd + 1).trim()
+}
+
+/**
+ * Rimuove paragrafi finali che lasciano un concetto aperto (terminano con `:` o senza chiusura di frase)
+ * e ripulisce l'ultimo paragrafo se contiene una frase finale incompleta.
+ */
+private fun sanitizeParagraphsToCompleteConcepts(text: String): String {
+    val rawParagraphs = text.trim()
+        .split(Regex("""\r?\n\s*\r?\n"""))
+        .map { it.trim() }
+        .filter { it.isNotBlank() }
+    if (rawParagraphs.isEmpty()) return ""
+
+    val cleaned = rawParagraphs.toMutableList()
+    while (cleaned.isNotEmpty()) {
+        val last = cleaned.last()
+        when {
+            last.endsWith(":") -> cleaned.removeAt(cleaned.lastIndex)
+            isAbruptlyTruncatedBio(last) -> {
+                val fixed = trimToCompleteSentence(last)
+                if (fixed.isBlank() || fixed.endsWith(":")) {
+                    cleaned.removeAt(cleaned.lastIndex)
+                } else {
+                    cleaned[cleaned.lastIndex] = fixed
+                    break
+                }
+            }
+            else -> break
+        }
+    }
+    return cleaned.joinToString("\n\n").trim()
+}
+
 /**
  * Pulisce il testo della biografia fornito da Last.fm:
  * - rimuove tag HTML
  * - rimuove rimandi promozionali "Read more on Last.fm" e licenze Creative Commons in calce
  * - decodifica entità HTML comuni (&quot;, &apos;, &#39;, &amp;, &lt;, &gt;)
  * - normalizza i ritorni a capo
- * - rimuove eventuali ellissi o puntini sospesi rimasti a fine testo
+ * - se il testo è stato troncato alla fonte ("..." / "…" prima del link o frase mozza),
+ *   taglia all'indietro fino all'ultima frase realmente completa invece di trasformare "..." in ".".
  */
 fun cleanLastFmBio(rawBio: String): String {
     var text = rawBio
     // Rimuove tag HTML
     text = text.replace(Regex("<[^>]*>"), "")
     // Rimuove rimandi promozionali "Read more on Last.fm"
-    text = text.replace(Regex("(?i)Read more on Last\\.fm.*"), "")
+    text = text.replace(Regex("(?is)Read more on Last\\.fm.*"), "")
     // Rimuove note di licenza Creative Commons in calce
-    text = text.replace(Regex("(?i)User-contributed text is available under the Creative Commons.*"), "")
+    text = text.replace(Regex("(?is)User-contributed text is available under the Creative Commons.*"), "")
     // Decodifica entità HTML comuni
     text = text.replace("&quot;", "\"")
         .replace("&apos;", "'")
@@ -1306,24 +1565,33 @@ fun cleanLastFmBio(rawBio: String): String {
     // Normalizza ritorni a capo multipli mantenendo i paragrafi puliti
     text = text.replace(Regex("\r\n"), "\n")
     text = text.replace(Regex("\n{3,}"), "\n\n")
-    // Rimuove eventuali puntini o ellissi lasciati in calce prima del link rimosso
-    text = text.replace(Regex("""\s*\.{2,}\s*$"""), ".").trim()
-    return text
+        .trim()
+
+    if (text.isBlank()) return ""
+
+    val hadTrailingEllipsis = Regex("""(?:\.{2,}|…)\s*$""").containsMatchIn(text)
+    if (hadTrailingEllipsis) {
+        text = text.replace(Regex("""\s*(?:\.{2,}|…)\s*$"""), "").trim()
+        return sanitizeParagraphsToCompleteConcepts(text)
+    }
+
+    return sanitizeParagraphsToCompleteConcepts(text)
 }
 
 /**
- * Limita la lunghezza delle biografie preservando rigorosamente l'integrità dei paragrafi e dei concetti.
- * Se il testo è strutturato in più paragrafi (separati da doppio a capo), include paragrafi completi
- * fino alla soglia desiderata (default ~2800 caratteri) e non tronca mai a metà di un paragrafo,
- * evitando di lasciare concetti incompiuti ("campati in aria").
- * Se il testo è un unico blocco indiviso, tronca alla fine della frase più vicina.
+ * Limita la lunghezza delle biografie preservando rigorosamente l'integrità dei paragrafi e delle frasi.
+ * - Se il testo è strutturato in più paragrafi, include solo paragrafi completi fino a [maxChars]
+ *   e scarta eventuali paragrafi finali che aprono concetti sospesi (es. terminanti con `:`).
+ * - Se il testo è un unico blocco lungo, tronca esclusivamente su un confine di frase reale
+ *   (ignorando abbreviazioni come `feat.`, `S.r.l.`, `Dr.`, `J. Cole`) senza mai emettere mezze frasi con `...`.
  */
 fun limitBiographyLength(bio: String, maxChars: Int = 2800): String {
-    val trimmed = bio.trim()
-    if (trimmed.length <= maxChars) return trimmed
+    val sanitized = sanitizeParagraphsToCompleteConcepts(bio)
+    if (sanitized.isBlank()) return ""
+    if (sanitized.length <= maxChars) return sanitized
 
     // 1. Se il testo è strutturato in paragrafi (separati da doppio a capo)
-    val paragraphs = trimmed.split(Regex("""\r?\n\s*\r?\n"""))
+    val paragraphs = sanitized.split(Regex("""\r?\n\s*\r?\n"""))
         .map { it.trim() }
         .filter { it.isNotBlank() }
 
@@ -1333,16 +1601,17 @@ fun limitBiographyLength(bio: String, maxChars: Int = 2800): String {
 
         for (paragraph in paragraphs) {
             val addedLength = if (keptParagraphs.isEmpty()) paragraph.length else paragraph.length + 2 // +2 per "\n\n"
-            // Se l'aggiunta del paragrafo rientra nel limite, oppure se è il primo paragrafo entro una soglia estesa
             if (accumulatedLength + addedLength <= maxChars || (keptParagraphs.isEmpty() && addedLength <= maxChars + 400)) {
                 keptParagraphs.add(paragraph)
                 accumulatedLength += addedLength
             } else {
-                // Non possiamo includere questo intero paragrafo senza superare maxChars.
-                // Se abbiamo già almeno 1 paragrafo completo, ci fermiamo qui per non lasciare
-                // il concetto campato in aria.
                 break
             }
+        }
+
+        // Rimuovi eventuali paragrafi finali che terminano con `:` (concetto introdotto ma tagliato)
+        while (keptParagraphs.isNotEmpty() && keptParagraphs.last().endsWith(":")) {
+            keptParagraphs.removeAt(keptParagraphs.lastIndex)
         }
 
         if (keptParagraphs.isNotEmpty()) {
@@ -1350,32 +1619,30 @@ fun limitBiographyLength(bio: String, maxChars: Int = 2800): String {
         }
     }
 
-    // 2. Se è un unico paragrafo lungo senza interruzioni di riga, tronchiamo a fine frase
-    val sub = trimmed.substring(0, maxChars)
-    val sentenceEndRegex = Regex("""[.!?](\s+|$)""")
-    val matches = sentenceEndRegex.findAll(sub).toList()
-    val lastMatch = matches.lastOrNull()
-
-    if (lastMatch != null && lastMatch.range.first >= (maxChars * 0.4).toInt()) {
-        return trimmed.substring(0, lastMatch.range.first + 1).trim()
+    // 2. Unico paragrafo lungo senza interruzioni di riga: tronca a fine frase reale (abbreviation-aware)
+    val sentenceEnds = findRealSentenceEndIndices(sanitized)
+    val minAcceptableIndex = (maxChars * 0.35).toInt()
+    val withinLimit = sentenceEnds.lastOrNull { it + 1 <= maxChars && it >= minAcceptableIndex }
+    if (withinLimit != null) {
+        return sanitized.substring(0, withinLimit + 1).trim()
     }
 
-    // Se non troviamo una chiusura prima di maxChars, cerca la fine frase poco dopo (fino a maxChars + 250)
-    val extensionLimit = (maxChars + 250).coerceAtMost(trimmed.length)
-    val extendedSub = trimmed.substring(0, extensionLimit)
-    val extendedMatches = sentenceEndRegex.findAll(extendedSub).toList()
-    val extendedMatch = extendedMatches.firstOrNull { it.range.first >= maxChars }
+    // Se non troviamo una chiusura prima di maxChars, estendi fino a maxChars + 350 per chiudere la frase in corso
+    val extensionLimit = (maxChars + 350).coerceAtMost(sanitized.length)
+    val extendedMatch = sentenceEnds.firstOrNull { it + 1 > maxChars && it + 1 <= extensionLimit }
     if (extendedMatch != null) {
-        return trimmed.substring(0, extendedMatch.range.first + 1).trim()
+        return sanitized.substring(0, extendedMatch + 1).trim()
     }
 
-    // Fallback: tronca all'ultimo spazio aggiungendo ellissi
-    val lastSpace = sub.lastIndexOf(' ')
-    return if (lastSpace > (maxChars * 0.4).toInt()) {
-        trimmed.substring(0, lastSpace).trim() + "..."
-    } else {
-        sub.trim() + "..."
+    // Ultimo tentativo: qualunque frase reale precedente a maxChars (evitando sempre tagli a metà frase)
+    val anyEarlier = sentenceEnds.lastOrNull { it + 1 <= maxChars }
+    if (anyEarlier != null) {
+        return sanitized.substring(0, anyEarlier + 1).trim()
     }
+
+    // Se l'intero testo non contiene nemmeno una chiusura entro la finestra, restituisci vuoto
+    // piuttosto che mostrare una frase tagliata bruscamente a metà.
+    return ""
 }
 
 /**
@@ -1644,7 +1911,19 @@ private val GENERIC_CATALOG_BIO_WORDS = setOf(
     "music", "musica", "album", "single", "singolo", "singoli", "band", "song", "songs",
     "canzone", "canzoni", "brano", "brani", "live", "tour", "rock", "pop", "rap", "trap",
     "jazz", "metal", "indie", "soul", "funk", "blues", "disco", "solo", "intro", "outro",
-    "italia", "italy", "italian", "italiano", "italiana", "american", "british", "english"
+    "italia", "italy", "italian", "italiano", "italiana", "american", "british", "english",
+    // Parole comuni EN/IT che producono falsi positivi nelle biografie di omonimi
+    "home", "love", "time", "life", "night", "world", "money", "dream", "dreams", "free",
+    "real", "fire", "rain", "star", "stars", "days", "day", "way", "man", "new", "old",
+    "one", "two", "all", "now", "out", "back", "down", "good", "bad", "best", "last",
+    "first", "more", "less", "high", "low", "heart", "mind", "city", "road", "light",
+    "dark", "gold", "blue", "black", "white", "red", "summer", "winter", "alone", "forever",
+    "casa", "vita", "notte", "tempo", "amore", "mondo", "sole", "cuore", "giorno", "giorni",
+    "fuoco", "acqua", "strada", "citta", "storia", "anno", "anni", "uomo", "donna", "sempre",
+    "tutto", "niente", "nulla", "vero", "vera", "nuovo", "nuova", "primo", "prima", "ultimo",
+    "ultima", "senza", "dentro", "fuori", "sopra", "sotto", "oggi", "ieri", "domani", "bene",
+    "male", "arte", "sogno", "sogni", "luce", "ombra", "mare", "cielo", "terra", "aria",
+    "voce", "mano", "mani", "occhi", "testa", "mente", "anima", "oro", "nero", "bianco"
 )
 
 fun containsCatalogTitle(normalizedText: String, rawTitle: String): Boolean {
@@ -1738,17 +2017,25 @@ fun disambiguateMultiArtistBio(
 }
 
 /**
- * Estrae la parte biografica iniziale/rilevante da un estratto `explaintext=1` di MediaWiki,
- * rimuovendo le sezioni finali di discografia/note/collegamenti esterni e le intestazioni `== ... ==`.
+ * Estrae la parte biografica iniziale/rilevante da un estratto `explaintext=1` di MediaWiki:
+ * - rimuove le sezioni di discografia/note/collegamenti esterni e le intestazioni `== ... ==`
+ * - separa il lead (sezione introduttiva) dalle sezioni biografiche successive
+ * - gestisce il troncamento di MediaWiki (`exchars=6000` terminante con `...` o frase incompleta)
+ *   eliminando sempre frasi mozze e paragrafi introduttivi che terminano con `:`.
  */
 fun extractWikipediaIntroText(fullExtract: String): String {
     val lines = fullExtract.lines()
     val stopHeadings = setOf(
         "discografia", "discography", "videografia", "videography", "filmografia", "filmography",
         "tour", "tournée", "note", "notes", "references", "bibliografia", "bibliography",
-        "voci correlate", "see also", "altri progetti", "collegamenti esterni", "external links"
+        "voci correlate", "see also", "altri progetti", "collegamenti esterni", "external links",
+        "premi e riconoscimenti", "awards and nominations", "formazione", "band members", "membri"
     )
-    val kept = mutableListOf<String>()
+
+    val leadLines = mutableListOf<String>()
+    val bodyLines = mutableListOf<String>()
+    var inBody = false
+
     for (line in lines) {
         val trimmed = line.trim()
         if (trimmed.startsWith("==")) {
@@ -1756,11 +2043,41 @@ fun extractWikipediaIntroText(fullExtract: String): String {
             if (headingTitle in stopHeadings) {
                 break
             }
+            inBody = true
+            if (bodyLines.isNotEmpty() && bodyLines.last().isNotBlank()) {
+                bodyLines.add("")
+            }
             continue
         }
-        if (trimmed.isNotBlank() || kept.lastOrNull()?.isNotBlank() == true) {
-            kept.add(trimmed)
+        val target = if (inBody) bodyLines else leadLines
+        if (trimmed.isNotBlank() || target.lastOrNull()?.isNotBlank() == true) {
+            target.add(trimmed)
         }
     }
-    return kept.joinToString("\n").replace(Regex("""\n{3,}"""), "\n\n").trim()
+
+    val cleanLead = sanitizeParagraphsToCompleteConcepts(
+        leadLines.joinToString("\n").replace(Regex("""\n{3,}"""), "\n\n").trim()
+    )
+    val cleanBody = sanitizeParagraphsToCompleteConcepts(
+        bodyLines.joinToString("\n").replace(Regex("""\n{3,}"""), "\n\n").trim()
+    )
+
+    if (cleanLead.isBlank()) return cleanBody
+    if (cleanBody.isBlank()) return cleanLead
+
+    // Unisci il lead ai paragrafi completi della sezione biografica fino a ~2200 caratteri,
+    // evitando di trascinare sezioni troncate o concetti a metà.
+    val combined = StringBuilder(cleanLead)
+    val bodyParagraphs = cleanBody.split(Regex("""\r?\n\s*\r?\n"""))
+        .map { it.trim() }
+        .filter { it.isNotBlank() && !it.endsWith(":") }
+
+    for (para in bodyParagraphs) {
+        if (combined.length + 2 + para.length <= 2200 || combined.length < 260) {
+            combined.append("\n\n").append(para)
+        } else {
+            break
+        }
+    }
+    return sanitizeParagraphsToCompleteConcepts(combined.toString())
 }

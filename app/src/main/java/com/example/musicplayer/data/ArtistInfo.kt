@@ -11,6 +11,8 @@ package com.example.musicplayer.data
  * @param isCustomBio Indica se la biografia è stata modificata o impostata manualmente dall'utente.
  * @param lastUpdated Timestamp di ultimo aggiornamento locale della cache.
  * @param disambiguationVersion Versione del motore di disambiguazione anti-omonimia con cui è stata verificata la voce.
+ * @param biographyLang Codice lingua effettivo rilevato del testo biografico salvato ("it" o "en").
+ * @param biographyRequestedLang Codice lingua preferito dell'app al momento dell'ultimo fetch remoto.
  */
 data class ArtistInfo(
     val name: String,
@@ -20,5 +22,7 @@ data class ArtistInfo(
     val isCustomPhoto: Boolean = false,
     val isCustomBio: Boolean = false,
     val lastUpdated: Long = System.currentTimeMillis(),
-    val disambiguationVersion: Int = 0
+    val disambiguationVersion: Int = 0,
+    val biographyLang: String? = null,
+    val biographyRequestedLang: String? = null
 )

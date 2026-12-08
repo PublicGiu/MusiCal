@@ -58,6 +58,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -178,15 +179,17 @@ fun ArtistDetailSheet(
             .distinct()
     }
 
+    val activeLocaleTag = LocalConfiguration.current.locales.toLanguageTags()
+
     // Valore iniziale immediato dalla cache in-memory (zero I/O sul Main Thread)
-    val initialCachedInfo = remember(displayArtistName, artistInfoRepository) {
+    val initialCachedInfo = remember(displayArtistName, artistInfoRepository, activeLocaleTag) {
         if (displayArtistName.isNotBlank()) {
             artistInfoRepository?.peekCachedArtistInfo(displayArtistName)
         } else null
     }
 
     // Informazioni profilo artista (foto HD Deezer e biografia Wikipedia/Last.fm disambiguate)
-    val artistInfoFlow = remember(displayArtistName, artistInfoRepository, referenceTrackTitles, referenceAlbumTitles) {
+    val artistInfoFlow = remember(displayArtistName, artistInfoRepository, referenceTrackTitles, referenceAlbumTitles, activeLocaleTag) {
         if (displayArtistName.isNotBlank() && artistInfoRepository != null) {
             artistInfoRepository.getArtistInfoFlow(
                 artistName = displayArtistName,

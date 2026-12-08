@@ -68,6 +68,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -642,10 +643,41 @@ fun AlbumDetailView(
     }
 }
 
+internal enum class SwipeToQueueDecision {
+    WAIT,
+    ACCEPT_LEFT_SWIPE,
+    REJECT
+}
+
+/**
+ * Arbitro puro e deterministico per il gesto di swipe-to-queue su una riga brano:
+ * - se l'evento è già consumato da un altro contenitore (es. HorizontalPager / LazyColumn), rifiuta subito;
+ * - se il movimento verticale è dominante, lascia scorrere la lista;
+ * - se il movimento è verso destra, lascia passare il gesto al HorizontalPager padre;
+ * - se il movimento è orizzontale verso sinistra sopra [touchSlopPx], aggancia lo swipe-to-queue
+ *   prima che il HorizontalPager raggiunga la propria soglia.
+ */
+internal fun evaluateSwipeToQueueDirection(
+    deltaX: Float,
+    deltaY: Float,
+    touchSlopPx: Float,
+    isAlreadyConsumed: Boolean
+): SwipeToQueueDecision {
+    if (isAlreadyConsumed) return SwipeToQueueDecision.REJECT
+    val absX = abs(deltaX)
+    val absY = abs(deltaY)
+    return when {
+        absY > touchSlopPx && absY >= absX -> SwipeToQueueDecision.REJECT
+        deltaX > touchSlopPx -> SwipeToQueueDecision.REJECT
+        deltaX < -touchSlopPx && absX > absY * 1.15f -> SwipeToQueueDecision.ACCEPT_LEFT_SWIPE
+        else -> SwipeToQueueDecision.WAIT
+    }
+}
+
 /**
  * Contenitore che abilita il gesto di swipe orizzontale verso sinistra su una canzone
  * per metterla in coda di riproduzione con resistenza elastica e feedback visivo animato,
- * senza interferire con lo scorrimento verticale della LazyColumn.
+ * senza interferire con lo scorrimento verticale della LazyColumn né con un HorizontalPager padre.
  */
 @Composable
 internal fun SwipeToQueueTrackItem(
@@ -653,11 +685,16 @@ internal fun SwipeToQueueTrackItem(
     onSwipeToQueue: () -> Unit,
     modifier: Modifier = Modifier,
     key: Any = track.id,
+    enabled: Boolean = true,
+    onSwipeActiveChange: ((Boolean) -> Unit)? = null,
     content: @Composable () -> Unit
 ) {
     val coroutineScope = rememberCoroutineScope()
     val density = LocalDensity.current
-    val touchSlopPx = with(density) { 16.dp.toPx() }
+    val latestEnabled by rememberUpdatedState(enabled)
+    val latestOnSwipeToQueue by rememberUpdatedState(onSwipeToQueue)
+    val latestOnSwipeActiveChange by rememberUpdatedState(onSwipeActiveChange)
+    val maxSlopPx = with(density) { 8.dp.toPx() }
     val thresholdPx = with(density) { 72.dp.toPx() }
     val maxElasticOffsetPx = with(density) { 120.dp.toPx() }
 
@@ -709,70 +746,81 @@ internal fun SwipeToQueueTrackItem(
         modifier = modifier
             .fillMaxWidth()
             .pointerInput(key) {
+                val effectiveSlopPx = minOf(viewConfiguration.touchSlop * 0.85f, maxSlopPx).coerceAtLeast(1f)
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
+                    if (!latestEnabled) return@awaitEachGesture
+
                     var pointerId = down.id
                     var isHorizontalSwipe = false
-                    var gestureRejected = false
 
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val change = event.changes.firstOrNull { it.id == pointerId }
-                            ?: event.changes.firstOrNull()
-                        if (change == null || !change.pressed) break
-                        pointerId = change.id
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == pointerId }
+                                ?: event.changes.firstOrNull()
+                            if (change == null || !change.pressed) break
+                            pointerId = change.id
 
-                        val deltaX = change.position.x - down.position.x
-                        val deltaY = change.position.y - down.position.y
+                            val deltaX = change.position.x - down.position.x
+                            val deltaY = change.position.y - down.position.y
 
-                        if (!isHorizontalSwipe && !gestureRejected) {
-                            val absX = abs(deltaX)
-                            val absY = abs(deltaY)
-                            if (absY > touchSlopPx && absY >= absX) {
-                                // Movimento verticale dominante: lascia scorrere liberamente la LazyColumn
-                                gestureRejected = true
-                                break
-                            } else if (deltaX > touchSlopPx) {
-                                // Swipe verso destra: ignorato
-                                gestureRejected = true
-                                break
-                            } else if (deltaX < -touchSlopPx && absX > absY * 1.15f) {
-                                isHorizontalSwipe = true
+                            if (!isHorizontalSwipe) {
+                                if (!latestEnabled) break
+                                when (
+                                    evaluateSwipeToQueueDirection(
+                                        deltaX = deltaX,
+                                        deltaY = deltaY,
+                                        touchSlopPx = effectiveSlopPx,
+                                        isAlreadyConsumed = change.isConsumed
+                                    )
+                                ) {
+                                    SwipeToQueueDecision.REJECT -> break
+                                    SwipeToQueueDecision.WAIT -> Unit
+                                    SwipeToQueueDecision.ACCEPT_LEFT_SWIPE -> {
+                                        isHorizontalSwipe = true
+                                        latestOnSwipeActiveChange?.invoke(true)
+                                    }
+                                }
+                            }
+
+                            if (isHorizontalSwipe) {
+                                change.consume()
+                                val rawLeftDrag = (-deltaX - effectiveSlopPx).coerceAtLeast(0f)
+                                val elasticDistance = if (rawLeftDrag <= thresholdPx) {
+                                    rawLeftDrag
+                                } else {
+                                    thresholdPx + (rawLeftDrag - thresholdPx) * 0.45f
+                                }
+                                val clampedOffset = (-elasticDistance).coerceIn(-maxElasticOffsetPx, 0f)
+                                coroutineScope.launch {
+                                    swipeOffsetX.snapTo(clampedOffset)
+                                }
                             }
                         }
 
                         if (isHorizontalSwipe) {
-                            change.consume()
-                            val rawLeftDrag = (-deltaX - touchSlopPx).coerceAtLeast(0f)
-                            val elasticDistance = if (rawLeftDrag <= thresholdPx) {
-                                rawLeftDrag
-                            } else {
-                                thresholdPx + (rawLeftDrag - thresholdPx) * 0.45f
+                            val triggered = swipeOffsetX.value <= -thresholdPx
+                            if (triggered) {
+                                latestOnSwipeToQueue()
                             }
-                            val clampedOffset = (-elasticDistance).coerceIn(-maxElasticOffsetPx, 0f)
                             coroutineScope.launch {
-                                swipeOffsetX.snapTo(clampedOffset)
+                                swipeOffsetX.animateTo(
+                                    targetValue = 0f,
+                                    animationSpec = spring(
+                                        dampingRatio = Spring.DampingRatioMediumBouncy,
+                                        stiffness = Spring.StiffnessMediumLow
+                                    )
+                                )
+                            }
+                        } else if (swipeOffsetX.value != 0f) {
+                            coroutineScope.launch {
+                                swipeOffsetX.animateTo(0f)
                             }
                         }
-                    }
-
-                    if (isHorizontalSwipe) {
-                        val triggered = swipeOffsetX.value <= -thresholdPx
-                        if (triggered) {
-                            onSwipeToQueue()
-                        }
-                        coroutineScope.launch {
-                            swipeOffsetX.animateTo(
-                                targetValue = 0f,
-                                animationSpec = spring(
-                                    dampingRatio = Spring.DampingRatioMediumBouncy,
-                                    stiffness = Spring.StiffnessMediumLow
-                                )
-                            )
-                        }
-                    } else if (swipeOffsetX.value != 0f) {
-                        coroutineScope.launch {
-                            swipeOffsetX.animateTo(0f)
+                    } finally {
+                        if (isHorizontalSwipe) {
+                            latestOnSwipeActiveChange?.invoke(false)
                         }
                     }
                 }

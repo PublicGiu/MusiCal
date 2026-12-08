@@ -1,6 +1,7 @@
 package com.example.musicplayer.data.tagger.writer
 
 import android.app.Activity
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.IntentSender
@@ -33,7 +34,21 @@ import java.io.FileOutputStream
 class StorageWriteManager(private val context: Context) {
 
     /**
+     * Risolve l'URI effettivo del brano su MediaStore, ricostruendolo da `track.id`
+     * qualora `track.uri` fosse `Uri.EMPTY` (es. traccia ripristinata dal MediaController).
+     */
+    fun resolveEffectiveTrackUri(track: AudioTrack): Uri {
+        if (track.uri != Uri.EMPTY) return track.uri
+        if (track.id > 0L) {
+            return ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, track.id)
+        }
+        return track.uri
+    }
+
+    /**
      * Prepara il file temporaneo in cache applicando i nuovi tag e copertina.
+     * Rileva automaticamente il formato reale dai magic bytes qualora `displayName` sia assente
+     * o l'estensione non corrisponda al container interno (es. M4A/FLAC/OGG salvati come .mp3).
      */
     suspend fun prepareTrackInCache(
         track: AudioTrack,
@@ -42,19 +57,42 @@ class StorageWriteManager(private val context: Context) {
     ): File? = withContext(Dispatchers.IO) {
         var tempFile: File? = null
         try {
-            val rawExt = track.displayName.substringAfterLast('.', "mp3")
-                .filter { it.isLetterOrDigit() }
-            val extension = rawExt.ifBlank { "mp3" }
-            val file = File(context.cacheDir, "tag_${track.id}_${System.currentTimeMillis()}.$extension")
+            val effectiveUri = resolveEffectiveTrackUri(track)
+            if (effectiveUri == Uri.EMPTY) return@withContext null
+
+            val rawExt = track.displayName
+                .takeIf { it.contains('.') }
+                ?.substringAfterLast('.')
+                ?.filter { it.isLetterOrDigit() }
+                ?.lowercase()
+                .orEmpty()
+            val initialExtension = rawExt.ifBlank { "mp3" }
+            val stamp = System.currentTimeMillis()
+            var file = File(context.cacheDir, "tag_${track.id}_$stamp.$initialExtension")
             tempFile = file
 
-            context.contentResolver.openInputStream(track.uri)?.use { input ->
+            context.contentResolver.openInputStream(effectiveUri)?.use { input ->
                 FileOutputStream(file).use { output ->
                     input.copyTo(output, bufferSize = 64 * 1024)
                 }
             } ?: run {
                 file.delete()
                 return@withContext null
+            }
+
+            if (file.length() == 0L) {
+                file.delete()
+                return@withContext null
+            }
+
+            // Verifica i magic bytes per correggere eventuali estensioni mancanti o errate
+            val detectedExt = detectAudioExtensionFromMagicBytes(file)
+            if (detectedExt != null && detectedExt != initialExtension && detectedExt in SUPPORTED_TAGGER_EXTENSIONS) {
+                val renamed = File(context.cacheDir, "tag_${track.id}_$stamp.$detectedExt")
+                if (file.renameTo(renamed)) {
+                    file = renamed
+                    tempFile = renamed
+                }
             }
 
             val success = AudioTagWriter.writeTags(file, metadata, options)
@@ -71,6 +109,79 @@ class StorageWriteManager(private val context: Context) {
             tempFile?.delete()
             e.printStackTrace()
             null
+        }
+    }
+
+    companion object {
+        private val SUPPORTED_TAGGER_EXTENSIONS = setOf("mp3", "flac", "m4a", "ogg", "wav")
+
+        /**
+         * Identifica il container audio reale dai primi byte del file (magic bytes),
+         * indipendentemente dall'estensione del nome file.
+         */
+        internal fun detectAudioExtensionFromMagicBytes(file: File): String? {
+            return try {
+                val header = ByteArray(64)
+                val read = FileInputStream(file).use { it.read(header) }
+                if (read < 4) return null
+                detectAudioExtensionFromHeader(header, read)
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        internal fun detectAudioExtensionFromHeader(header: ByteArray, length: Int = header.size): String? {
+            if (length < 4) return null
+            // FLAC: "fLaC"
+            if (header[0] == 'f'.code.toByte() &&
+                header[1] == 'L'.code.toByte() &&
+                header[2] == 'a'.code.toByte() &&
+                header[3] == 'C'.code.toByte()
+            ) {
+                return "flac"
+            }
+            // WAV: "RIFF" ... "WAVE"
+            if (length >= 12 &&
+                header[0] == 'R'.code.toByte() &&
+                header[1] == 'I'.code.toByte() &&
+                header[2] == 'F'.code.toByte() &&
+                header[3] == 'F'.code.toByte() &&
+                header[8] == 'W'.code.toByte() &&
+                header[9] == 'A'.code.toByte() &&
+                header[10] == 'V'.code.toByte() &&
+                header[11] == 'E'.code.toByte()
+            ) {
+                return "wav"
+            }
+            // MP4 / M4A: bytes 4..7 == "ftyp"
+            if (length >= 8 &&
+                header[4] == 'f'.code.toByte() &&
+                header[5] == 't'.code.toByte() &&
+                header[6] == 'y'.code.toByte() &&
+                header[7] == 'p'.code.toByte()
+            ) {
+                return "m4a"
+            }
+            // OGG container: "OggS" (distingue Opus non supportato da Vorbis)
+            if (header[0] == 'O'.code.toByte() &&
+                header[1] == 'g'.code.toByte() &&
+                header[2] == 'g'.code.toByte() &&
+                header[3] == 'S'.code.toByte()
+            ) {
+                val ascii = String(header, 0, length, Charsets.ISO_8859_1)
+                return if (ascii.contains("OpusHead")) "opus" else "ogg"
+            }
+            // MP3 con header ID3v2 ("ID3") o sync frame MPEG (0xFF 0xE0..0xFF)
+            if (header[0] == 'I'.code.toByte() &&
+                header[1] == 'D'.code.toByte() &&
+                header[2] == '3'.code.toByte()
+            ) {
+                return "mp3"
+            }
+            if ((header[0].toInt() and 0xFF) == 0xFF && (header[1].toInt() and 0xE0) == 0xE0) {
+                return "mp3"
+            }
+            return null
         }
     }
 
@@ -116,7 +227,9 @@ class StorageWriteManager(private val context: Context) {
             }
 
             // 1. Scrittura fisica sullo stream del MediaStore
-            context.contentResolver.openOutputStream(track.uri, "rwt")?.use { output ->
+            val effectiveUri = resolveEffectiveTrackUri(track)
+            if (effectiveUri == Uri.EMPTY) return@withContext false
+            context.contentResolver.openOutputStream(effectiveUri, "rwt")?.use { output ->
                 FileInputStream(preparedFile).use { input ->
                     input.copyTo(output, bufferSize = 64 * 1024)
                 }
@@ -138,7 +251,7 @@ class StorageWriteManager(private val context: Context) {
             try {
                 val storageManager = context.getSystemService(android.os.storage.StorageManager::class.java)
                 val volumeRoot = try {
-                    storageManager?.getStorageVolume(track.uri)?.directory
+                    storageManager?.getStorageVolume(effectiveUri)?.directory
                 } catch (_: Exception) {
                     null
                 } ?: android.os.Environment.getExternalStorageDirectory()
@@ -185,7 +298,7 @@ class StorageWriteManager(private val context: Context) {
                     metadata.discNumber?.let { put(MediaStore.Audio.Media.DISC_NUMBER, it) }
                     metadata.releaseYear?.let { put(MediaStore.Audio.Media.YEAR, it) }
                 }
-                context.contentResolver.update(track.uri, values, null, null)
+                context.contentResolver.update(effectiveUri, values, null, null)
             } catch (_: Exception) {
                 // Se l'aggiornamento diretto dei campi DB non è supportato da qualche colonna, si affida al MediaScanner
             }

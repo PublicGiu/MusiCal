@@ -82,4 +82,15 @@ class AudioTagWriterTest {
         val vorbisField = vorbisTag.createField(artwork)
         assertNotNull(vorbisField)
     }
+
+    @Test
+    fun `detectAudioExtensionFromHeader identifies real container formats from magic bytes`() {
+        assertEquals("flac", StorageWriteManager.detectAudioExtensionFromHeader("fLaC\u0000\u0000".toByteArray(Charsets.ISO_8859_1)))
+        assertEquals("wav", StorageWriteManager.detectAudioExtensionFromHeader("RIFF\u0000\u0000\u0000\u0000WAVEfmt ".toByteArray(Charsets.ISO_8859_1)))
+        assertEquals("m4a", StorageWriteManager.detectAudioExtensionFromHeader("\u0000\u0000\u0000\u0020ftypM4A ".toByteArray(Charsets.ISO_8859_1)))
+        assertEquals("ogg", StorageWriteManager.detectAudioExtensionFromHeader("OggS\u0000\u0002vorbis".toByteArray(Charsets.ISO_8859_1)))
+        assertEquals("opus", StorageWriteManager.detectAudioExtensionFromHeader("OggS\u0000\u0002OpusHead".toByteArray(Charsets.ISO_8859_1)))
+        assertEquals("mp3", StorageWriteManager.detectAudioExtensionFromHeader("ID3\u0003\u0000\u0000".toByteArray(Charsets.ISO_8859_1)))
+        assertEquals("mp3", StorageWriteManager.detectAudioExtensionFromHeader(byteArrayOf(0xFF.toByte(), 0xFB.toByte(), 0x90.toByte(), 0x00)))
+    }
 }

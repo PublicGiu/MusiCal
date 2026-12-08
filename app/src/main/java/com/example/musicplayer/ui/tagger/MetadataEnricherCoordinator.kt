@@ -14,6 +14,7 @@ import com.example.musicplayer.data.isGenericAlbum
 import com.example.musicplayer.data.isMixedOrGeneric
 import com.example.musicplayer.data.isTrackUnreleased
 import com.example.musicplayer.data.isUnreleasedAlbumTitle
+import com.example.musicplayer.data.representativeAlbumArtist
 import com.example.musicplayer.data.tagger.model.DeezerSearchTrack
 import com.example.musicplayer.data.tagger.model.EnrichedMetadata
 import com.example.musicplayer.data.tagger.repository.EnricherOptions
@@ -510,7 +511,7 @@ class MetadataEnricherCoordinator(
             // 2. Mappa unificata (per raggruppare i brani sotto l'album ufficiale unico senza corrompere tracce già valide)
             val rawLocalAlbumLower = album.title.trim().lowercase(Locale.ROOT)
             val isAmbiguousUnknownLocalTitle = rawLocalAlbumLower in setOf("sconosciuto", "unknown")
-            val hasPotentiallyValidLocalAlbum = !isGenericAlbum(album.title, album.artist) &&
+            val hasPotentiallyValidLocalAlbum = !isGenericAlbum(album.title, album.artist, album.representativeAlbumArtist()) &&
                 !album.title.contains("(Brani singoli)") &&
                 !isUnreleasedAlbumTitle(album.title)
             val nonGenericCandidates = individualMap.values.filter {
@@ -561,7 +562,7 @@ class MetadataEnricherCoordinator(
                 val fallbackSearchTitle = unifiedAlbumRef.album.ifBlank { album.title }
                 val fallbackSearchArtist = unifiedAlbumRef.albumArtist.ifBlank { album.artist }
                 val isFallbackSearchable = (unifiedAlbumRef.hasAuthoritativeDeezerAlbum() ||
-                    !isGenericAlbum(fallbackSearchTitle, fallbackSearchArtist)) &&
+                    !isGenericAlbum(fallbackSearchTitle, fallbackSearchArtist, unifiedAlbumRef.albumArtist)) &&
                     !fallbackSearchTitle.contains("(Brani singoli)") &&
                     !isUnreleasedAlbumTitle(fallbackSearchTitle)
                 // Se l'album locale aveva già un titolo valido, accetta il fallback solo se coincide o c'è consenso maggioritario
@@ -823,7 +824,8 @@ class MetadataEnricherCoordinator(
             clearPendingWrites()
             pendingWrites[track] = PendingWrite(preparedFile, effectiveMeta, options.includeLyrics)
 
-            val intentSender = storageWriteManager.createWriteRequestIntentSender(listOf(track.uri))
+            val effectiveUri = storageWriteManager.resolveEffectiveTrackUri(track)
+            val intentSender = storageWriteManager.createWriteRequestIntentSender(listOf(effectiveUri))
             if (intentSender != null) {
                 _writeRequestIntentSender.value = intentSender
             } else {
@@ -903,7 +905,7 @@ class MetadataEnricherCoordinator(
                         return@launch
                     }
                     pendingWrites[track] = PendingWrite(prepared, meta, trackOpts.includeLyrics)
-                    urisToAuthorize.add(track.uri)
+                    urisToAuthorize.add(storageWriteManager.resolveEffectiveTrackUri(track))
                 }
             }
 
@@ -928,7 +930,7 @@ class MetadataEnricherCoordinator(
                             return@launch
                         }
                         pendingWrites[movedTrack] = PendingWrite(prepared, movedMeta, trackOpts.includeLyrics)
-                        urisToAuthorize.add(movedTrack.uri)
+                        urisToAuthorize.add(storageWriteManager.resolveEffectiveTrackUri(movedTrack))
                     }
                 }
             }

@@ -132,18 +132,18 @@ class ArtistInfoRepositoryTest {
 
     @Test
     fun testLastFmBioCleanup() {
-        val rawBioContent = """
+        val rawCompleteBio = """
             Antonio Serretti, in arte &quot;Tony Boy&quot;, è un rapper &amp; cantante italiano nato a Padova nel 1999.
-            Ha pubblicato l&#39;album &apos;Going Hard&apos; e Nostalgia...
+            Ha pubblicato l&#39;album &apos;Going Hard&apos; e Nostalgia.
             
             <a href="https://www.last.fm/music/Tony+Boy">Read more on Last.fm</a>.
             User-contributed text is available under the Creative Commons By-SA License; additional terms may apply.
         """.trimIndent()
 
-        val cleanBio = cleanLastFmBio(rawBioContent)
+        val cleanBio = cleanLastFmBio(rawCompleteBio)
 
         assertTrue(cleanBio.startsWith("Antonio Serretti, in arte \"Tony Boy\", è un rapper & cantante italiano"))
-        assertTrue(cleanBio.contains("l'album 'Going Hard' e Nostalgia"))
+        assertTrue(cleanBio.contains("l'album 'Going Hard' e Nostalgia."))
         assertTrue(cleanBio.endsWith("."))
         assertFalse(cleanBio.endsWith("..."))
         assertFalse(cleanBio.contains("Last.fm"))
@@ -152,6 +152,19 @@ class ArtistInfoRepositoryTest {
         assertFalse(cleanBio.contains("&quot;"))
         assertFalse(cleanBio.contains("&amp;"))
         assertFalse(cleanBio.contains("&#39;"))
+
+        // Se Last.fm ha troncato la seconda frase con "...", non deve mascherarla con "." ma tagliare all'ultima frase completa
+        val rawTruncatedBio = """
+            Antonio Serretti, in arte &quot;Tony Boy&quot;, è un rapper &amp; cantante italiano nato a Padova nel 1999.
+            Ha pubblicato l&#39;album &apos;Going Hard&apos; insieme a diversi produttori tra cui...
+            <a href="https://www.last.fm/music/Tony+Boy">Read more on Last.fm</a>.
+        """.trimIndent()
+
+        val trimmedTruncated = cleanLastFmBio(rawTruncatedBio)
+        assertEquals(
+            "Antonio Serretti, in arte \"Tony Boy\", è un rapper & cantante italiano nato a Padova nel 1999.",
+            trimmedTruncated
+        )
     }
 
     @Test
@@ -819,5 +832,302 @@ class ArtistInfoRepositoryTest {
 
         assertEquals("https://cdn.deezer.com/artist/888/pic.jpg", info.photoUrl)
         assertNull(info.biography)
+    }
+
+    @Test
+    fun testDetectBiographyLanguageItalianAndEnglish() {
+        val itBio = "Antonio Serretti, noto come Tony Boy, è un rapper e cantante italiano nato a Padova nel 1999. Ha pubblicato l'album Going Hard e il singolo The Rhythm of the Night."
+        val enBio = "Aubrey Drake Graham is a Canadian rapper, singer, and songwriter. He gained recognition for his debut studio album Thank Me Later released in 2010."
+
+        assertEquals("it", detectBiographyLanguage(itBio))
+        assertEquals("en", detectBiographyLanguage(enBio))
+        assertNull(detectBiographyLanguage("Hi"))
+    }
+
+    @Test
+    fun testLimitBiographyLengthIgnoresAbbreviationsAndDropsOpenColonParagraphs() {
+        val textWithAbbrev = "Ha collaborato con J. Cole e Dr. Dre nel singolo feat. Sfera Ebbasta pubblicato da Universal S.r.l. nel 2023. Nel 2024 è uscito il secondo disco che ha ottenuto il platino."
+        val limited = limitBiographyLength(textWithAbbrev, maxChars = 120)
+        // Non deve tagliare dopo "J.", "Dr.", "feat." o "S.r.l.", ma alla chiusura reale dopo "2023."
+        assertEquals(
+            "Ha collaborato con J. Cole e Dr. Dre nel singolo feat. Sfera Ebbasta pubblicato da Universal S.r.l. nel 2023.",
+            limited
+        )
+
+        val textWithOpenColon = "Primo paragrafo completo che descrive la carriera dell'artista.\n\nTra i suoi principali collaboratori figurano:"
+        val cleaned = limitBiographyLength(textWithOpenColon, maxChars = 500)
+        assertEquals("Primo paragrafo completo che descrive la carriera dell'artista.", cleaned)
+        assertFalse(cleaned.endsWith(":"))
+    }
+
+    @Test
+    fun testExtractWikipediaIntroTextRemovesMediaWikiTruncationAndColons() {
+        val truncatedWiki = """
+            Mario Rossi è un cantautore italiano attivo dagli anni duemila.
+
+            == Biografia ==
+            Nel 2015 pubblica il suo primo album in studio che ottiene un buon riscontro di critica. Nel 2018 partecipa a diversi festival nazionali collaborando con...
+        """.trimIndent()
+
+        val extracted = extractWikipediaIntroText(truncatedWiki)
+        assertTrue(extracted.contains("Mario Rossi è un cantautore italiano"))
+        assertTrue(extracted.contains("Nel 2015 pubblica il suo primo album in studio che ottiene un buon riscontro di critica."))
+        assertFalse(extracted.contains("Nel 2018 partecipa"))
+        assertFalse(isAbruptlyTruncatedBio(extracted))
+    }
+
+    @Test
+    fun testLanguageStrictnessRejectsEnglishLastFmWhenItalianSelectedAndSwitchesOnLanguageChange() = runBlocking {
+        val mockContext = Mockito.mock(Context::class.java)
+        Mockito.`when`(mockContext.filesDir).thenReturn(tempFolder.root)
+
+        var currentLang = "it"
+        val mockClient = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                val url = chain.request().url
+                val host = url.host
+                val path = url.encodedPath
+                val bodyJson = when {
+                    host == "api.deezer.com" && path == "/search" -> {
+                        """
+                        {
+                          "data": [
+                            {
+                              "id": 1001,
+                              "title": "God's Plan",
+                              "title_short": "God's Plan",
+                              "artist": { "id": 501, "name": "Drake", "picture_xl": "https://cdn.deezer.com/drake.jpg" },
+                              "album": { "id": 601, "title": "Scorpion" }
+                            }
+                          ]
+                        }
+                        """.trimIndent()
+                    }
+                    host == "api.deezer.com" && path == "/artist/501/top" -> {
+                        """{"data": [{"title": "God's Plan", "title_short": "God's Plan"}]}"""
+                    }
+                    host == "api.deezer.com" && path == "/artist/501/albums" -> {
+                        """{"data": [{"title": "Scorpion"}]}"""
+                    }
+                    // Last.fm restituisce inglese ANCHE quando lang=it (comportamento reale di Last.fm!)
+                    host.contains("last.fm") && url.queryParameter("method") == "artist.getinfo" -> {
+                        """
+                        {
+                          "artist": {
+                            "name": "Drake",
+                            "bio": {
+                              "content": "Aubrey Drake Graham is a Canadian rapper and singer who released the album Scorpion and the hit single God's Plan."
+                            }
+                          }
+                        }
+                        """.trimIndent()
+                    }
+                    host.contains("last.fm") && url.queryParameter("method") == "artist.gettoptracks" -> {
+                        """{"toptracks": {"track": [{"name": "God's Plan"}]}}"""
+                    }
+                    // Wikipedia IT ha la bio italiana verificata
+                    host == "it.wikipedia.org" && path == "/w/api.php" && url.queryParameter("prop")?.contains("extracts") == true -> {
+                        """
+                        {
+                          "query": {
+                            "pages": {
+                              "10": {
+                                "pageid": 10,
+                                "title": "Drake (rapper)",
+                                "description": "rapper canadese",
+                                "extract": "Aubrey Drake Graham, noto come Drake, è un rapper e cantante canadese. Nel 2018 ha pubblicato l'album Scorpion contenente il singolo God's Plan."
+                              }
+                            }
+                          }
+                        }
+                        """.trimIndent()
+                    }
+                    // Wikipedia EN ha la bio inglese verificata
+                    host == "en.wikipedia.org" && path == "/w/api.php" && url.queryParameter("prop")?.contains("extracts") == true -> {
+                        """
+                        {
+                          "query": {
+                            "pages": {
+                              "20": {
+                                "pageid": 20,
+                                "title": "Drake (musician)",
+                                "description": "Canadian rapper",
+                                "extract": "Aubrey Drake Graham is a Canadian rapper and singer who released the album Scorpion featuring the hit single God's Plan."
+                              }
+                            }
+                          }
+                        }
+                        """.trimIndent()
+                    }
+                    else -> """{}"""
+                }
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(bodyJson.toResponseBody("application/json".toMediaType()))
+                    .build()
+            })
+            .build()
+
+        val repo = ArtistInfoRepository(
+            context = mockContext,
+            client = mockClient,
+            preferredLanguageProvider = { currentLang }
+        )
+        LastFmConfig.setCustomCredentials("test_key", "test_secret")
+        try {
+            // 1. Con app in italiano: scarta Last.fm (inglese!) e sceglie Wikipedia IT
+            val infoIt = repo.getArtistInfo(
+                artistName = "Drake",
+                referenceTrackTitles = listOf("God's Plan"),
+                referenceAlbumTitles = listOf("Scorpion")
+            )
+            assertEquals("it", infoIt.biographyLang)
+            assertEquals("it", infoIt.biographyRequestedLang)
+            assertEquals("Wikipedia", infoIt.source)
+            assertTrue(infoIt.biography!!.contains("è un rapper e cantante canadese"))
+
+            // 2. Cambio lingua a inglese: invalida automaticamente la cache IT e carica la bio EN
+            currentLang = "en"
+            val infoEn = repo.getArtistInfo(
+                artistName = "Drake",
+                referenceTrackTitles = listOf("God's Plan"),
+                referenceAlbumTitles = listOf("Scorpion")
+            )
+            assertEquals("en", infoEn.biographyLang)
+            assertEquals("en", infoEn.biographyRequestedLang)
+            assertTrue(infoEn.biography!!.contains("Canadian rapper"))
+        } finally {
+            LastFmConfig.setCustomCredentials(null, null)
+        }
+    }
+
+    @Test
+    fun testLeavesBiographyEmptyWhenOnlyWrongLanguageExists() = runBlocking {
+        val mockContext = Mockito.mock(Context::class.java)
+        Mockito.`when`(mockContext.filesDir).thenReturn(tempFolder.root)
+
+        val mockClient = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                val url = chain.request().url
+                val host = url.host
+                val bodyJson = when {
+                    host.contains("last.fm") && url.queryParameter("method") == "artist.getinfo" -> {
+                        """
+                        {
+                          "artist": {
+                            "name": "Foreign Indie",
+                            "bio": {
+                              "content": "Foreign Indie is an American indie band formed in Portland who released the album Velvet Horizon and the song Neon Skyline."
+                            }
+                          }
+                        }
+                        """.trimIndent()
+                    }
+                    host.contains("last.fm") && url.queryParameter("method") == "artist.gettoptracks" -> {
+                        """{"toptracks": {"track": [{"name": "Neon Skyline"}]}}"""
+                    }
+                    else -> """{}"""
+                }
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(bodyJson.toResponseBody("application/json".toMediaType()))
+                    .build()
+            })
+            .build()
+
+        val repo = ArtistInfoRepository(
+            context = mockContext,
+            client = mockClient,
+            preferredLanguageProvider = { "it" }
+        )
+        LastFmConfig.setCustomCredentials("test_key", "test_secret")
+        try {
+            val info = repo.getArtistInfo(
+                artistName = "Foreign Indie",
+                forceRefresh = true,
+                referenceTrackTitles = listOf("Neon Skyline"),
+                referenceAlbumTitles = listOf("Velvet Horizon")
+            )
+            assertNull("Se esiste solo in inglese con app in italiano, la bio deve restare vuota", info.biography)
+            assertEquals("it", info.biographyRequestedLang)
+        } finally {
+            LastFmConfig.setCustomCredentials(null, null)
+        }
+    }
+
+    @Test
+    fun testUnverifiedFamousHomonymOnDeezerDoesNotContaminateBiography() = runBlocking {
+        val mockContext = Mockito.mock(Context::class.java)
+        Mockito.`when`(mockContext.filesDir).thenReturn(tempFolder.root)
+
+        val mockClient = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                val url = chain.request().url
+                val host = url.host
+                val path = url.encodedPath
+                val bodyJson = when {
+                    // Ricerca brano locale "Inedito Locale" non trova nulla su Deezer
+                    host == "api.deezer.com" && path == "/search" -> """{"data": []}"""
+                    // search/artist trova 1 solo omonimo famoso su Deezer ("Unk" americano)
+                    host == "api.deezer.com" && path == "/search/artist" -> {
+                        """{"data": [{"id": 9999, "name": "Unk", "picture_xl": "https://cdn.deezer.com/wrong_unk.jpg"}]}"""
+                    }
+                    host == "api.deezer.com" && path == "/artist/9999/top" -> {
+                        """{"data": [{"title": "Walk It Out", "title_short": "Walk It Out"}]}"""
+                    }
+                    host == "api.deezer.com" && path == "/artist/9999/albums" -> {
+                        """{"data": [{"title": "Beat'n Down Yo Block!"}]}"""
+                    }
+                    // Wikipedia IT ha uno stub breve (< 500 char) dell'omonimo famoso americano
+                    host == "it.wikipedia.org" && path == "/w/api.php" && url.queryParameter("prop")?.contains("extracts") == true -> {
+                        """
+                        {
+                          "query": {
+                            "pages": {
+                              "55": {
+                                "pageid": 55,
+                                "title": "Unk",
+                                "description": "rapper statunitense",
+                                "extract": "Unk è stato un rapper statunitense noto per il singolo Walk It Out e per la sua vita ad Atlanta."
+                              }
+                            }
+                          }
+                        }
+                        """.trimIndent()
+                    }
+                    else -> """{}"""
+                }
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(bodyJson.toResponseBody("application/json".toMediaType()))
+                    .build()
+            })
+            .build()
+
+        val repo = ArtistInfoRepository(
+            context = mockContext,
+            client = mockClient,
+            preferredLanguageProvider = { "it" }
+        )
+        LastFmConfig.setCustomCredentials(null, null)
+        // L'artista locale ha brani completamente diversi (inclusa una parola comune "Vita" che non deve fare falso positivo!)
+        val info = repo.getArtistInfo(
+            artistName = "Unk",
+            forceRefresh = true,
+            referenceTrackTitles = listOf("Inedito Locale", "Vita"),
+            referenceAlbumTitles = listOf("sconosciuto")
+        )
+
+        assertNull("Non deve mostrare la foto dell'omonimo famoso non verificato", info.photoUrl)
+        assertNull("Non deve mostrare la biografia dell'omonimo famoso", info.biography)
     }
 }

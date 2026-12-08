@@ -18,7 +18,10 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -1044,7 +1047,10 @@ fun PlaylistDetailView(
             var draggingIndex by remember { mutableStateOf<Int?>(null) }
             var dragOffsetY by remember { mutableFloatStateOf(0f) }
             val density = LocalDensity.current
+            val hapticFeedback = LocalHapticFeedback.current
             val itemHeightPx = remember(density) { with(density) { 72.dp.toPx() } }
+            val latestPlaylistTracks by rememberUpdatedState(playlistTracks)
+            val latestOnMoveTrack by rememberUpdatedState(onMoveTrack)
 
             LaunchedEffect(playlistTracks) {
                 if (draggingIndex == null) {
@@ -1055,6 +1061,7 @@ fun PlaylistDetailView(
             LazyColumn(
                 state = listState,
                 modifier = Modifier.weight(1f),
+                userScrollEnabled = draggingIndex == null,
                 contentPadding = PaddingValues(bottom = 12.dp)
             ) {
                 itemsIndexed(
@@ -1081,72 +1088,87 @@ fun PlaylistDetailView(
                         {
                             Box(
                                 modifier = Modifier
-                                    .size(36.dp)
-                                    .pointerInput(track.id, localTracks.size) {
-                                        detectDragGestures(
-                                            onDragStart = {
-                                                initialDragIndex = currentIndex
-                                                draggingIndex = currentIndex
-                                                dragOffsetY = 0f
-                                            },
-                                            onDrag = { change, dragAmount ->
-                                                change.consume()
-                                                dragOffsetY += dragAmount.y
-                                                val curr = draggingIndex ?: return@detectDragGestures
-                                                val threshold = itemHeightPx * 0.7f
-                                                if (dragOffsetY > threshold && curr < localTracks.size - 1) {
-                                                    val next = curr + 1
-                                                    val mutable = localTracks.toMutableList()
-                                                    val item = mutable.removeAt(curr)
-                                                    mutable.add(next, item)
-                                                    localTracks = mutable
-                                                    draggingIndex = next
-                                                    dragOffsetY -= itemHeightPx
-                                                } else if (dragOffsetY < -threshold && curr > 0) {
-                                                    val prev = curr - 1
-                                                    val mutable = localTracks.toMutableList()
-                                                    val item = mutable.removeAt(curr)
-                                                    mutable.add(prev, item)
-                                                    localTracks = mutable
-                                                    draggingIndex = prev
-                                                    dragOffsetY += itemHeightPx
+                                    .size(44.dp)
+                                    .pointerInput(track.id) {
+                                        awaitEachGesture {
+                                            val down = awaitFirstDown(requireUnconsumed = false)
+                                            // Consuma immediatamente il down: blocca onLongClick/onClick di TrackListItem,
+                                            // SwipeToQueueTrackItem e lo scroll verticale della LazyColumn.
+                                            down.consume()
+                                            var pointerId = down.id
+                                            var completedNormally = false
+
+                                            initialDragIndex = currentIndex
+                                            draggingIndex = currentIndex
+                                            dragOffsetY = 0f
+                                            hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
+
+                                            try {
+                                                while (true) {
+                                                    val event = awaitPointerEvent()
+                                                    val change = event.changes.firstOrNull { it.id == pointerId }
+                                                        ?: event.changes.firstOrNull()
+                                                    if (change == null || !change.pressed) {
+                                                        completedNormally = true
+                                                        break
+                                                    }
+                                                    pointerId = change.id
+                                                    val dy = change.position.y - change.previousPosition.y
+                                                    change.consume()
+
+                                                    val curr = draggingIndex ?: continue
+                                                    dragOffsetY += dy
+                                                    val step = computePlaylistReorderStep(
+                                                        currentIndex = curr,
+                                                        itemCount = localTracks.size,
+                                                        dragOffsetY = dragOffsetY,
+                                                        itemHeightPx = itemHeightPx
+                                                    )
+                                                    if (step.targetIndex != curr) {
+                                                        val mutable = localTracks.toMutableList()
+                                                        val moved = mutable.removeAt(curr)
+                                                        mutable.add(step.targetIndex, moved)
+                                                        localTracks = mutable
+                                                        draggingIndex = step.targetIndex
+                                                        dragOffsetY = step.adjustedOffsetY
+                                                    }
                                                 }
-                                            },
-                                            onDragEnd = {
+                                            } finally {
                                                 val from = initialDragIndex
                                                 val to = draggingIndex
-                                                if (from != null && to != null && from != to) {
-                                                    onMoveTrack(from, to)
+                                                if (completedNormally && from != null && to != null && from != to) {
+                                                    latestOnMoveTrack?.invoke(from, to)
+                                                } else if (!completedNormally) {
+                                                    localTracks = latestPlaylistTracks
                                                 }
                                                 initialDragIndex = null
                                                 draggingIndex = null
                                                 dragOffsetY = 0f
-                                            },
-                                            onDragCancel = {
-                                                initialDragIndex = null
-                                                draggingIndex = null
-                                                dragOffsetY = 0f
-                                                localTracks = playlistTracks
                                             }
-                                        )
+                                        }
                                     },
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.DragHandle,
                                     contentDescription = stringResource(R.string.drag_to_reorder),
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                                    modifier = Modifier.size(20.dp)
+                                    tint = if (isBeingDragged) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                                    },
+                                    modifier = Modifier.size(22.dp)
                                 )
                             }
                         }
                     } else null
 
-                    if (onAddToQueueClick != null && draggingIndex == null) {
+                    if (onAddToQueueClick != null) {
                         SwipeToQueueTrackItem(
                             track = track,
                             onSwipeToQueue = { onAddToQueueClick(track) },
-                            key = track.id.toString()
+                            key = track.id.toString(),
+                            enabled = draggingIndex == null
                         ) {
                             TrackListItem(
                                 track = track,
@@ -1163,7 +1185,8 @@ fun PlaylistDetailView(
                                 onAutoTagClick = onAutoTagTrackClick,
                                 onArtistClick = onArtistClick,
                                 onAlbumClick = onAlbumClick,
-                                dragHandle = dragHandleComponent
+                                dragHandle = dragHandleComponent,
+                                longClickEnabled = draggingIndex == null
                             )
                         }
                     } else {
@@ -1182,7 +1205,8 @@ fun PlaylistDetailView(
                             onAutoTagClick = onAutoTagTrackClick,
                             onArtistClick = onArtistClick,
                             onAlbumClick = onAlbumClick,
-                            dragHandle = dragHandleComponent
+                            dragHandle = dragHandleComponent,
+                            longClickEnabled = draggingIndex == null
                         )
                     }
                 }
@@ -1446,4 +1470,35 @@ fun AddToPlaylistDialog(
             }
         }
     )
+}
+
+internal data class PlaylistReorderStep(
+    val targetIndex: Int,
+    val adjustedOffsetY: Float
+)
+
+/**
+ * Calcola lo step di riordino verticale durante il drag di un brano nella playlist:
+ * sposta di una posizione verso il basso o verso l'alto al superamento del 70% dell'altezza riga,
+ * compensando l'offset residuo per evitare salti visivi.
+ */
+internal fun computePlaylistReorderStep(
+    currentIndex: Int,
+    itemCount: Int,
+    dragOffsetY: Float,
+    itemHeightPx: Float
+): PlaylistReorderStep {
+    if (itemCount <= 1 || itemHeightPx <= 0f) {
+        return PlaylistReorderStep(currentIndex, dragOffsetY)
+    }
+    val threshold = itemHeightPx * 0.7f
+    return when {
+        dragOffsetY > threshold && currentIndex < itemCount - 1 -> {
+            PlaylistReorderStep(currentIndex + 1, dragOffsetY - itemHeightPx)
+        }
+        dragOffsetY < -threshold && currentIndex > 0 -> {
+            PlaylistReorderStep(currentIndex - 1, dragOffsetY + itemHeightPx)
+        }
+        else -> PlaylistReorderStep(currentIndex, dragOffsetY)
+    }
 }

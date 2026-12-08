@@ -732,7 +732,6 @@ internal fun inferArtistAndTitleWhenUntagged(
 private val ALWAYS_GENERIC_ALBUM_NAMES = setOf(
     "album sconosciuto",
     "unknown album",
-    "unknown",
     "<unknown>",
     "download",
     "downloads",
@@ -740,6 +739,19 @@ private val ALWAYS_GENERIC_ALBUM_NAMES = setOf(
     "telegram audio",
     "telegram documents",
     "whatsapp audio",
+    "mp3",
+    "flac"
+)
+
+/**
+ * Titoli ambigui che possono essere placeholder/cartelle generiche per file senza tag,
+ * ma corrispondono anche a titoli reali di album ufficiali (es. "Sconosciuto" di Unk/Silent Bob,
+ * "MUSIC" di Playboi Carti/Madonna, "Singles", "Soundtrack", "Unknown", ecc.) quando i brani
+ * possiedono un `albumArtist` esplicito e valido.
+ */
+private val AMBIGUOUS_GENERIC_ALBUM_NAMES = setOf(
+    "sconosciuto",
+    "unknown",
     "music",
     "musica",
     "audio",
@@ -750,13 +762,7 @@ private val ALWAYS_GENERIC_ALBUM_NAMES = setOf(
     "singles",
     "inediti",
     "nuove",
-    "mp3",
-    "flac",
     "soundtrack"
-)
-
-private val AMBIGUOUS_UNKNOWN_ALBUM_NAMES = setOf(
-    "sconosciuto"
 )
 
 private val VARIOUS_ARTISTS_NAMES = setOf(
@@ -843,9 +849,10 @@ fun isPartnerInCollab(soloArtist: String?, collabArtist: String?): Boolean {
 
 /**
  * Verifica se una stringa di album è generica o assente.
- * "Sconosciuto" è il placeholder italiano standard di MediaStore per i brani privi di album,
- * perciò è trattato come generico salvo quando il file possiede un `albumArtist` esplicito
- * (es. salvato dall'Auto-Tagger) o appartiene all'album reale "Sconosciuto" di Silent Bob.
+ * Titoli ambigui come "Sconosciuto", "Unknown", "Music", "Singles", "Soundtrack", ecc.
+ * sono trattati come generici quando il file è privo di `albumArtist`, ma vengono riconosciuti
+ * come album reali quando il file possiede un `albumArtist` esplicito e valido (es. salvato
+ * dall'Auto-Tagger / Uniforma Album) o appartiene all'album reale "Sconosciuto" di Silent Bob.
  */
 fun isGenericAlbum(
     name: String?,
@@ -855,13 +862,14 @@ fun isGenericAlbum(
     if (name.isNullOrBlank()) return true
     val normalized = name.trim().lowercase(java.util.Locale.ROOT)
     if (normalized in ALWAYS_GENERIC_ALBUM_NAMES) return true
-    if (normalized in AMBIGUOUS_UNKNOWN_ALBUM_NAMES) {
+    if (normalized in AMBIGUOUS_GENERIC_ALBUM_NAMES) {
         val hasExplicitAlbumArtist = !albumArtist.isNullOrBlank() &&
             !isVariousArtists(albumArtist) &&
             !QuerySanitizer.isArtistUnknownOrDirty(albumArtist)
         if (hasExplicitAlbumArtist) return false
-        val isSilentBob = artist?.let { extractMainArtist(it).equals("Silent Bob", ignoreCase = true) } == true
-        return !isSilentBob
+        val isSilentBobSconosciuto = normalized == "sconosciuto" &&
+            artist?.let { extractMainArtist(it).equals("Silent Bob", ignoreCase = true) } == true
+        return !isSilentBobSconosciuto
     }
     return false
 }
@@ -1056,6 +1064,25 @@ fun isTrackUnreleased(
 }
 
 /**
+ * Restituisce l'`albumArtist` esplicito e coerente delle tracce dell'album (se presente e univoco),
+ * escludendo placeholder generici e "Various Artists".
+ */
+internal fun Album.representativeAlbumArtist(): String? {
+    val validAlbumArtists = tracks
+        .map { it.albumArtist.trim() }
+        .filter {
+            it.isNotBlank() &&
+                !isVariousArtists(it) &&
+                !QuerySanitizer.isArtistUnknownOrDirty(it)
+        }
+    if (validAlbumArtists.isEmpty()) return null
+    val distinctMain = validAlbumArtists
+        .map { extractMainArtist(it).ifBlank { it }.lowercase(java.util.Locale.ROOT) }
+        .distinct()
+    return if (distinctMain.size == 1) validAlbumArtists.first() else null
+}
+
+/**
  * Verifica se un album raggruppa tracce eterogenee (album diversi o titolo generico)
  * che necessitano di separazione/disaggregazione.
  */
@@ -1063,8 +1090,8 @@ fun Album.isMixedOrGeneric(): Boolean {
     // Un album "Unreleased" di un singolo artista è una raccolta intenzionale e non un album misto anomalo
     if (isUnreleasedAlbumTitle(title)) return false
 
-    // 1. Album con nome generico ("Album sconosciuto", "Downloads", ecc.) o collezione di brani singoli
-    if (isGenericAlbum(title, artist = artist) || title.contains("(Brani singoli)")) return true
+    // 1. Collezione sintetica di brani singoli
+    if (title.contains("(Brani singoli)")) return true
 
     // 2. Tracce che presentano tag album differenti e non generici
     val distinctAlbums = tracks
@@ -1072,6 +1099,10 @@ fun Album.isMixedOrGeneric(): Boolean {
         .map { it.album.trim().lowercase(java.util.Locale.ROOT) }
         .distinct()
     if (distinctAlbums.size > 1) return true
+
+    // 3. Album con nome generico ("Album sconosciuto", "Downloads", ecc.), considerando l'albumArtist reale delle tracce
+    val explicitAlbumArtist = representativeAlbumArtist()
+    if (isGenericAlbum(title, artist = artist, albumArtist = explicitAlbumArtist)) return true
 
     // Se tutte le tracce condividono lo stesso titolo album non generico, l'album è unificato/ufficiale
     return false

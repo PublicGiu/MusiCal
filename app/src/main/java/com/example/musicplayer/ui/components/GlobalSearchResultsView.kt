@@ -37,7 +37,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -102,11 +106,17 @@ fun GlobalSearchResultsView(
     )
     val coroutineScope = rememberCoroutineScope()
     val selectedFilter = filters.getOrElse(pagerState.targetPage) { SearchFilter.ALL }
+    var isTrackSwipeActive by remember { mutableStateOf(false) }
+
+    LaunchedEffect(pagerState.currentPage, query) {
+        isTrackSwipeActive = false
+    }
 
     Column(modifier = modifier.fillMaxSize()) {
         SearchFilterSelectorRow(
             selectedFilter = selectedFilter,
             onFilterSelected = { filter ->
+                isTrackSwipeActive = false
                 coroutineScope.launch {
                     pagerState.animateScrollToPage(filter.ordinal)
                 }
@@ -119,7 +129,7 @@ fun GlobalSearchResultsView(
                 .weight(1f)
                 .fillMaxWidth(),
             beyondViewportPageCount = 1,
-            userScrollEnabled = true
+            userScrollEnabled = !isTrackSwipeActive
         ) { page ->
             val filter = filters[page]
             val listState = rememberLazyListState()
@@ -174,12 +184,15 @@ fun GlobalSearchResultsView(
 
                     if (showTracks && matchingTracks.isNotEmpty()) {
                         searchTracksSection(
+                            filter = filter,
                             tracks = matchingTracks,
                             addTopSpacer = hasPreviousSection,
                             currentTrack = currentTrack,
                             isPlaying = isPlaying,
                             stats = stats,
                             favoriteTrackIds = favoriteTrackIds,
+                            swipeToQueueEnabled = !pagerState.isScrollInProgress,
+                            onTrackSwipeActiveChange = { active -> isTrackSwipeActive = active },
                             onTrackClick = onTrackClick,
                             onAddToQueueClick = onAddToQueueClick,
                             onAddToPlaylistClick = onAddToPlaylistClick,
@@ -324,12 +337,15 @@ private fun LazyListScope.searchArtistsSection(
 }
 
 private fun LazyListScope.searchTracksSection(
+    filter: SearchFilter,
     tracks: List<AudioTrack>,
     addTopSpacer: Boolean,
     currentTrack: AudioTrack?,
     isPlaying: Boolean,
     stats: Map<Long, TrackStats>,
     favoriteTrackIds: Set<Long>,
+    swipeToQueueEnabled: Boolean,
+    onTrackSwipeActiveChange: (Boolean) -> Unit,
     onTrackClick: (AudioTrack) -> Unit,
     onAddToQueueClick: (AudioTrack) -> Unit,
     onAddToPlaylistClick: (AudioTrack) -> Unit,
@@ -357,7 +373,9 @@ private fun LazyListScope.searchTracksSection(
         SwipeToQueueTrackItem(
             track = track,
             onSwipeToQueue = { onAddToQueueClick(track) },
-            key = "search_track_${track.id}"
+            key = "search_${filter.name}_track_${track.id}",
+            enabled = swipeToQueueEnabled,
+            onSwipeActiveChange = onTrackSwipeActiveChange
         ) {
             TrackListItem(
                 track = track,

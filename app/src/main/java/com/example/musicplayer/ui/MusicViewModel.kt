@@ -671,6 +671,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 AppLanguage.ENGLISH -> LocaleList.forLanguageTags("en")
             }
         } catch (_: Exception) {}
+        artistInfoRepository.onLanguageChanged()
     }
 
     fun setDynamicColorEnabled(enabled: Boolean) {

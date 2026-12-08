@@ -249,4 +249,106 @@ class AlbumGroupingTest {
             isGenericAlbum("Sconosciuto", artist = "Artista sconosciuto", albumArtist = "")
         )
     }
+
+    @Test
+    fun testUnifiedAlbumNamedSconosciutoForAnyArtistIsNotMixedOrGeneric() {
+        val tracks = listOf(
+            createTrack(
+                id = 601,
+                title = "SCONOSCIUTO",
+                albumId = 600,
+                album = "sconosciuto",
+                artist = "Unk",
+                albumArtist = "Unk",
+                trackNumber = 1
+            ),
+            createTrack(
+                id = 602,
+                title = "TOUCHDOWN (feat. Guest)",
+                albumId = 600,
+                album = "sconosciuto",
+                artist = "Unk feat. Guest",
+                albumArtist = "Unk",
+                trackNumber = 2
+            ),
+            createTrack(
+                id = 603,
+                title = "DENARO",
+                albumId = 600,
+                album = "sconosciuto",
+                artist = "Unk",
+                albumArtist = "Unk",
+                trackNumber = 3
+            )
+        )
+
+        val albums = groupTracksIntoAlbums(tracks)
+        assertEquals(1, albums.size)
+        val album = albums.first()
+        assertEquals("sconosciuto", album.title)
+        assertEquals("Unk", album.artist)
+        assertEquals(3, album.trackCount)
+        org.junit.Assert.assertFalse(
+            "Qualsiasi album unificato intitolato 'sconosciuto' con albumArtist valido non deve mostrare il banner misto",
+            album.isMixedOrGeneric()
+        )
+    }
+
+    @Test
+    fun testRealAlbumsWithAmbiguousTitlesAndExplicitAlbumArtistAreNotMixedOrGeneric() {
+        val ambiguousTitles = listOf("MUSIC", "Unknown", "Singles", "Soundtrack", "Musica", "Audio", "Tracks")
+        ambiguousTitles.forEachIndexed { idx, albumTitle ->
+            val tracks = listOf(
+                createTrack(
+                    id = 700L + idx * 2,
+                    title = "Track 1",
+                    albumId = 700L + idx,
+                    album = albumTitle,
+                    artist = "Artist $idx",
+                    albumArtist = "Artist $idx",
+                    trackNumber = 1
+                ),
+                createTrack(
+                    id = 701L + idx * 2,
+                    title = "Track 2",
+                    albumId = 700L + idx,
+                    album = albumTitle,
+                    artist = "Artist $idx feat. Other",
+                    albumArtist = "Artist $idx",
+                    trackNumber = 2
+                )
+            )
+            val albums = groupTracksIntoAlbums(tracks)
+            assertEquals("Album '$albumTitle' deve restare raggruppato come 1 album", 1, albums.size)
+            val album = albums.first()
+            assertEquals(albumTitle, album.title)
+            org.junit.Assert.assertFalse(
+                "Album reale '$albumTitle' con albumArtist esplicito non deve risultare mixed/generic",
+                album.isMixedOrGeneric()
+            )
+            // Senza albumArtist (es. file non taggato in cartella), lo stesso nome resta generico
+            assertTrue(
+                "Senza albumArtist, '$albumTitle' deve restare generico",
+                isGenericAlbum(albumTitle, artist = "Artist $idx", albumArtist = "")
+            )
+        }
+    }
+
+    @Test
+    fun testMixedAlbumWithConflictingAlbumArtistsRemainsMixed() {
+        val mixedAlbum = Album(
+            id = 999L,
+            title = "sconosciuto",
+            artist = "Artisti Vari",
+            albumArtUri = null,
+            tracks = listOf(
+                createTrack(1, "Song 1", 999L, "sconosciuto", artist = "Artist A", albumArtist = "Artist A"),
+                createTrack(2, "Song 2", 999L, "sconosciuto", artist = "Artist B", albumArtist = "Artist B")
+            )
+        )
+        assertTrue(
+            "Un album con albumArtist discordanti e titolo ambiguo deve restare segnalato come misto",
+            mixedAlbum.isMixedOrGeneric()
+        )
+    }
 }

@@ -1130,4 +1130,347 @@ class ArtistInfoRepositoryTest {
         assertNull("Non deve mostrare la foto dell'omonimo famoso non verificato", info.photoUrl)
         assertNull("Non deve mostrare la biografia dell'omonimo famoso", info.biography)
     }
+
+    @Test
+    fun testWikipediaBatchUsesExintroAndFetchesFullArticleWhenIntroOmitsTracks() = runBlocking {
+        val mockContext = Mockito.mock(Context::class.java)
+        Mockito.`when`(mockContext.filesDir).thenReturn(tempFolder.root)
+
+        var sawBatchWithExintro = false
+        var sawForbiddenExchars = false
+        var sawSingleFullArticleCall = false
+
+        val mockClient = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                val url = chain.request().url
+                val host = url.host
+                val path = url.encodedPath
+                val bodyJson = when {
+                    host == "api.deezer.com" -> """{"data": []}"""
+                    host == "it.wikipedia.org" && path == "/w/api.php" && url.queryParameter("list") == "search" -> {
+                        """{"query": {"search": [{"title": "Charlie Charles"}, {"title": "Marracash"}]}}"""
+                    }
+                    host == "it.wikipedia.org" && path == "/w/api.php" && url.queryParameter("prop")?.contains("extracts") == true -> {
+                        if (url.queryParameter("exchars") != null) {
+                            sawForbiddenExchars = true
+                        }
+                        if (url.queryParameter("exintro") == "1") {
+                            assertEquals("max", url.queryParameter("exlimit"))
+                            sawBatchWithExintro = true
+                            """
+                            {
+                              "query": {
+                                "pages": {
+                                  "101": {
+                                    "pageid": 101,
+                                    "title": "Charlie Charles",
+                                    "description": "produttore discografico italiano",
+                                    "extract": "Charlie Charles è un produttore discografico italiano."
+                                  },
+                                  "202": {
+                                    "pageid": 202,
+                                    "title": "Marracash",
+                                    "description": "rapper italiano (1979-)",
+                                    "extract": "Marracash, pseudonimo di Fabio Bartolo Rizzo, è un rapper e produttore discografico italiano."
+                                  }
+                                }
+                              }
+                            }
+                            """.trimIndent()
+                        } else {
+                            sawSingleFullArticleCall = true
+                            """
+                            {
+                              "query": {
+                                "pages": {
+                                  "202": {
+                                    "pageid": 202,
+                                    "title": "Marracash",
+                                    "extract": "Marracash, pseudonimo di Fabio Bartolo Rizzo, è un rapper e produttore discografico italiano.\n\n== Biografia ==\nNel 2019 ha pubblicato l'album Persona, seguito nel 2021 da Noi, loro, gli altri, entrambi certificati disco di platino in Italia.\n\n== Discografia ==\n* 2019 – Persona\n* 2021 – Noi, loro, gli altri"
+                                  }
+                                }
+                              }
+                            }
+                            """.trimIndent()
+                        }
+                    }
+                    else -> """{}"""
+                }
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(bodyJson.toResponseBody("application/json".toMediaType()))
+                    .build()
+            })
+            .build()
+
+        LastFmConfig.setCustomCredentials(null, null)
+        val repo = ArtistInfoRepository(
+            context = mockContext,
+            client = mockClient,
+            preferredLanguageProvider = { "it" }
+        )
+
+        val info = repo.getArtistInfo(
+            artistName = "Marracash",
+            forceRefresh = true,
+            referenceTrackTitles = listOf("Crudele"),
+            referenceAlbumTitles = listOf("Persona")
+        )
+
+        assertTrue("La query batch Wikipedia deve usare exintro=1&exlimit=max", sawBatchWithExintro)
+        assertFalse("La query Wikipedia non deve più usare exchars=6000", sawForbiddenExchars)
+        assertTrue("Quando l'incipit non cita i brani locali, deve interrogare l'articolo completo", sawSingleFullArticleCall)
+        assertNotNull("La biografia verificata dall'articolo completo deve essere popolata", info.biography)
+        assertTrue(info.biography!!.contains("Fabio Bartolo Rizzo"))
+        assertTrue(info.biography!!.contains("Persona"))
+        assertEquals("Wikipedia", info.source)
+        assertEquals("it", info.biographyLang)
+        assertEquals(ArtistInfoRepository.CURRENT_DISAMBIGUATION_VERSION, info.disambiguationVersion)
+    }
+
+    @Test
+    fun testCachedEmptyBioFromDisambiguationVersion3IsAutomaticallyUpgraded() = runBlocking {
+        val mockContext = Mockito.mock(Context::class.java)
+        Mockito.`when`(mockContext.filesDir).thenReturn(tempFolder.root)
+
+        // Simula la cache v0.3.4 con biography=null e disambiguationVersion=3
+        java.io.File(tempFolder.root, "artist_cache.json").writeText(
+            """
+            {
+              "sfera ebbasta": {
+                "name": "Sfera Ebbasta",
+                "photoUrl": "https://cdn.deezer.com/sfera.jpg",
+                "lastUpdated": 1700000000000,
+                "disambiguationVersion": 3,
+                "biographyRequestedLang": "it"
+              }
+            }
+            """.trimIndent()
+        )
+
+        val mockClient = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                val url = chain.request().url
+                val host = url.host
+                val path = url.encodedPath
+                val bodyJson = when {
+                    host == "api.deezer.com" -> """{"data": []}"""
+                    host == "it.wikipedia.org" && path == "/w/api.php" && url.queryParameter("prop")?.contains("extracts") == true -> {
+                        """
+                        {
+                          "query": {
+                            "pages": {
+                              "6081431": {
+                                "pageid": 6081431,
+                                "title": "Sfera Ebbasta",
+                                "description": "rapper italiano (1992-)",
+                                "extract": "Sfera Ebbasta, pseudonimo di Gionata Boschetti, è un rapper italiano salito alla ribalta con l'album XDVR e Rockstar."
+                              }
+                            }
+                          }
+                        }
+                        """.trimIndent()
+                    }
+                    else -> """{}"""
+                }
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(bodyJson.toResponseBody("application/json".toMediaType()))
+                    .build()
+            })
+            .build()
+
+        LastFmConfig.setCustomCredentials(null, null)
+        val repo = ArtistInfoRepository(
+            context = mockContext,
+            client = mockClient,
+            preferredLanguageProvider = { "it" }
+        )
+
+        val info = repo.getArtistInfo(
+            artistName = "Sfera Ebbasta",
+            forceRefresh = false,
+            referenceTrackTitles = listOf("Cupido"),
+            referenceAlbumTitles = listOf("Rockstar")
+        )
+
+        assertNotNull("La cache v3 vuota deve essere aggiornata automaticamente alla v4", info.biography)
+        assertTrue(info.biography!!.contains("Gionata Boschetti"))
+        assertEquals(ArtistInfoRepository.CURRENT_DISAMBIGUATION_VERSION, info.disambiguationVersion)
+    }
+
+    @Test
+    fun testAcronymAndRomanNumeralSentenceEndingsAreNotTruncated() {
+        val bioEndingWithAcronym = "Mario Rossi è un rapper italiano sotto contratto con Universal Music S.r.l."
+        assertFalse(isAbruptlyTruncatedBio(bioEndingWithAcronym))
+        assertEquals(bioEndingWithAcronym, limitBiographyLength(bioEndingWithAcronym))
+
+        val bioWithMidAndEndAcronym = "Ha esordito negli U.S.A. Nel 2022 ha pubblicato l'album Act I."
+        assertFalse(isAbruptlyTruncatedBio(bioWithMidAndEndAcronym))
+        assertEquals(bioWithMidAndEndAcronym, limitBiographyLength(bioWithMidAndEndAcronym))
+        assertEquals("Ha esordito negli U.S.A.", trimToCompleteSentence(bioWithMidAndEndAcronym, maxChars = 35))
+    }
+
+    @Test
+    fun testDiacriticAndApostropheNormalizedWikipediaMatching() {
+        val maneskinJson = JSONObject(
+            """
+            {
+                "title": "Måneskin",
+                "type": "standard",
+                "description": "gruppo musicale italiano",
+                "extract": "I Måneskin sono un gruppo musicale rock italiano formatosi a Roma nel 2016."
+            }
+            """.trimIndent()
+        )
+        assertTrue(isReliableMusicWikipediaPage(maneskinJson, "Maneskin", lang = "it"))
+
+        val beyonceJson = JSONObject(
+            """
+            {
+                "title": "Beyoncé",
+                "type": "standard",
+                "description": "American singer and songwriter",
+                "extract": "Beyoncé Giselle Knowles-Carter is an American singer and songwriter."
+            }
+            """.trimIndent()
+        )
+        assertTrue(isReliableMusicWikipediaPage(beyonceJson, "Beyonce", lang = "en"))
+
+        val gunsJson = JSONObject(
+            """
+            {
+                "title": "Guns N’ Roses",
+                "type": "standard",
+                "description": "American hard rock band",
+                "extract": "Guns N’ Roses is an American hard rock band from Los Angeles."
+            }
+            """.trimIndent()
+        )
+        assertTrue(isReliableMusicWikipediaPage(gunsJson, "Guns N' Roses", lang = "en"))
+    }
+
+    @Test
+    fun testCleanWikipediaPlainTextAndPartialDiscographyHeading() {
+        val rawExtract = """
+            Beyoncé Giselle Knowles-Carter (; Houston, 4 settembre 1981) è una cantante statunitense (ascoltaⓘ) ().
+
+            == Biografia ==
+            Ha venduto milioni di dischi in tutto il mondo [1].
+
+            == Discografia parziale ==
+            * 2003 – Dangerously in Love
+            * 2016 – Lemonade
+        """.trimIndent()
+
+        val cleaned = extractWikipediaIntroText(rawExtract)
+        assertTrue(cleaned.contains("(Houston, 4 settembre 1981)"))
+        assertFalse(cleaned.contains("(;"))
+        assertFalse(cleaned.contains("()"))
+        assertFalse(cleaned.contains("ⓘ"))
+        assertFalse(cleaned.contains("[1]"))
+        assertFalse(cleaned.contains("Dangerously in Love"))
+    }
+
+    @Test
+    fun testUnknownAndVariousArtistsPlaceholdersSkipNetwork() = runBlocking {
+        val mockContext = Mockito.mock(Context::class.java)
+        Mockito.`when`(mockContext.filesDir).thenReturn(tempFolder.root)
+        var networkCalls = 0
+        val mockClient = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                networkCalls++
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body("{}".toResponseBody("application/json".toMediaType()))
+                    .build()
+            })
+            .build()
+
+        val repo = ArtistInfoRepository(mockContext, mockClient)
+        val unknownInfo = repo.getArtistInfo("Artista sconosciuto", referenceTrackTitles = listOf("Track 1"))
+        val variousInfo = repo.getArtistInfo("Various Artists", referenceTrackTitles = listOf("Track 2"))
+
+        assertEquals(0, networkCalls)
+        assertNull(unknownInfo.biography)
+        assertNull(variousInfo.biography)
+    }
+
+    @Test
+    fun testOfflineBioFailureDoesNotLockNegativeCacheAndRetriesWhenOnline() = runBlocking {
+        val mockContext = Mockito.mock(Context::class.java)
+        Mockito.`when`(mockContext.filesDir).thenReturn(tempFolder.root)
+        var isOnline = false
+
+        val mockClient = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                if (!isOnline) {
+                    throw java.io.IOException("Simulated offline")
+                }
+                val url = chain.request().url
+                val bodyJson = if (url.host == "it.wikipedia.org" && url.queryParameter("prop")?.contains("extracts") == true) {
+                    """
+                    {
+                      "query": {
+                        "pages": {
+                          "99": {
+                            "pageid": 99,
+                            "title": "Lazza",
+                            "description": "rapper italiano",
+                            "extract": "Jacopo Lazzarini, noto come Lazza, è un rapper e musicista italiano autore dell'album Sirio e del brano Cenere."
+                          }
+                        }
+                      }
+                    }
+                    """.trimIndent()
+                } else {
+                    """{"data": []}"""
+                }
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(bodyJson.toResponseBody("application/json".toMediaType()))
+                    .build()
+            })
+            .build()
+
+        LastFmConfig.setCustomCredentials(null, null)
+        val repo = ArtistInfoRepository(
+            context = mockContext,
+            client = mockClient,
+            preferredLanguageProvider = { "it" }
+        )
+
+        // 1. Prima chiamata offline: fallisce senza bloccare biographyRequestedLang
+        val offlineInfo = repo.getArtistInfo(
+            artistName = "Lazza",
+            referenceTrackTitles = listOf("Cenere"),
+            referenceAlbumTitles = listOf("Sirio")
+        )
+        assertNull(offlineInfo.biography)
+        assertNull(offlineInfo.biographyRequestedLang)
+
+        // 2. Ritorno online senza forceRefresh: riprova automaticamente e carica la biografia!
+        isOnline = true
+        val onlineInfo = repo.getArtistInfo(
+            artistName = "Lazza",
+            forceRefresh = false,
+            referenceTrackTitles = listOf("Cenere"),
+            referenceAlbumTitles = listOf("Sirio")
+        )
+        assertNotNull(onlineInfo.biography)
+        assertTrue(onlineInfo.biography!!.contains("Jacopo Lazzarini"))
+        assertEquals("it", onlineInfo.biographyLang)
+    }
 }

@@ -11,10 +11,13 @@ import android.media.MediaMetadataRetriever
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.provider.MediaStore
+import android.util.Log
+import androidx.core.util.AtomicFile
 import androidx.exifinterface.media.ExifInterface
 import com.example.musicplayer.data.Album
 import com.example.musicplayer.data.AudioTrack
 import com.example.musicplayer.data.TaggedCoverStore
+import com.example.musicplayer.data.writeBytesSafely
 import com.example.musicplayer.data.tagger.model.EnrichedMetadata
 import com.example.musicplayer.data.tagger.repository.EnricherOptions
 import kotlinx.coroutines.Dispatchers
@@ -58,7 +61,10 @@ class StorageWriteManager(private val context: Context) {
         var tempFile: File? = null
         try {
             val effectiveUri = resolveEffectiveTrackUri(track)
-            if (effectiveUri == Uri.EMPTY) return@withContext null
+            if (effectiveUri == Uri.EMPTY) {
+                Log.e("StorageWriteManager", "prepareTrackInCache: empty URI for trackId=${track.id}")
+                return@withContext null
+            }
 
             val rawExt = track.displayName
                 .takeIf { it.contains('.') }
@@ -76,11 +82,13 @@ class StorageWriteManager(private val context: Context) {
                     input.copyTo(output, bufferSize = 64 * 1024)
                 }
             } ?: run {
+                Log.e("StorageWriteManager", "prepareTrackInCache: openInputStream returned null for uri=$effectiveUri")
                 file.delete()
                 return@withContext null
             }
 
             if (file.length() == 0L) {
+                Log.e("StorageWriteManager", "prepareTrackInCache: copied 0 bytes for uri=$effectiveUri")
                 file.delete()
                 return@withContext null
             }
@@ -99,6 +107,7 @@ class StorageWriteManager(private val context: Context) {
             if (success) {
                 file
             } else {
+                Log.e("StorageWriteManager", "prepareTrackInCache: AudioTagWriter.writeTags failed for ${file.name}")
                 file.delete()
                 null
             }
@@ -106,6 +115,7 @@ class StorageWriteManager(private val context: Context) {
             tempFile?.delete()
             throw e
         } catch (e: Exception) {
+            Log.e("StorageWriteManager", "prepareTrackInCache: unexpected error for trackId=${track.id}", e)
             tempFile?.delete()
             e.printStackTrace()
             null
@@ -216,14 +226,16 @@ class StorageWriteManager(private val context: Context) {
         track: AudioTrack,
         preparedFile: File,
         metadata: EnrichedMetadata,
-        includeLyrics: Boolean = true
+        includeLyrics: Boolean = true,
+        embedCover: Boolean = true
     ): Boolean = withContext(Dispatchers.IO) {
         try {
-            // 0. Estrazione / persistenza della copertina nello store locale prima che preparedFile venga rimosso
-            val coverToPersist = metadata.coverBytes?.takeIf { it.isNotEmpty() }
-                ?: AudioTagWriter.extractEmbeddedCoverBytes(preparedFile)
-            if (coverToPersist != null && coverToPersist.isNotEmpty()) {
-                TaggedCoverStore.saveTrackCover(context, track.id, coverToPersist)
+            // 0. Estrazione preventiva dell'eventuale copertina già scritta in preparedFile
+            val coverToPersist = if (embedCover) {
+                metadata.coverBytes?.takeIf { it.isNotEmpty() }
+                    ?: AudioTagWriter.extractEmbeddedCoverBytes(preparedFile)
+            } else {
+                AudioTagWriter.extractEmbeddedCoverBytes(preparedFile)
             }
 
             // 1. Scrittura fisica sullo stream del MediaStore
@@ -236,12 +248,17 @@ class StorageWriteManager(private val context: Context) {
                 output.flush()
             } ?: return@withContext false
 
-            // 2. Salvataggio locale del file .lrc sincronizzato nella memoria privata dell'app (solo se richiesto)
+            // 1.5 Persistenza nello store copertine locale solo dopo che la scrittura fisica sul file è riuscita
+            if (coverToPersist != null && coverToPersist.isNotEmpty()) {
+                TaggedCoverStore.saveTrackCover(context, track.id, coverToPersist)
+            }
+
+            // 2. Salvataggio locale del file .lrc (sincronizzato, semplice o flag strumentale) nella memoria privata dell'app
             if (includeLyrics) {
-                if (!metadata.syncedLyrics.isNullOrBlank()) {
-                    saveLyricsLocally(track.id, metadata.syncedLyrics)
-                } else if (metadata.isInstrumental) {
-                    saveLyricsLocally(track.id, "[instrumental:true]\n")
+                when {
+                    !metadata.syncedLyrics.isNullOrBlank() -> saveLyricsLocally(track.id, metadata.syncedLyrics)
+                    !metadata.plainLyrics.isNullOrBlank() -> saveLyricsLocally(track.id, metadata.plainLyrics)
+                    metadata.isInstrumental -> saveLyricsLocally(track.id, "[instrumental:true]\n")
                 }
             }
 
@@ -358,13 +375,14 @@ class StorageWriteManager(private val context: Context) {
     }
 
     /**
-     * Memorizza i testi sincronizzati (.lrc) o semplici nella directory filesDir/lyrics/
+     * Memorizza in modo atomico i testi sincronizzati (.lrc) o semplici nella directory filesDir/lyrics/
      */
     fun saveLyricsLocally(trackId: Long, lyricsContent: String) {
         try {
             val lyricsDir = File(context.filesDir, "lyrics").apply { mkdirs() }
             val lrcFile = File(lyricsDir, "$trackId.lrc")
-            lrcFile.writeText(lyricsContent)
+            val atomicFile = AtomicFile(lrcFile)
+            atomicFile.writeBytesSafely(lrcFile, lyricsContent.toByteArray(Charsets.UTF_8), "StorageWriteManager")
         } catch (e: Exception) {
             e.printStackTrace()
         }

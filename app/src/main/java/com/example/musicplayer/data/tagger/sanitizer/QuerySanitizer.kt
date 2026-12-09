@@ -27,10 +27,11 @@ object QuerySanitizer {
     /**
      * Rimuove il numero di traccia iniziale solo se seguito da un separatore esplicito (-, _, .)
      * oppure se è un numero a 2-3 cifre con zero iniziale (es. "01 Brano"), evitando di troncare
-     * titoli autentici che iniziano con un numero (es. "21 Guns", "7 Rings", "99 Problems", "505", "1979").
+     * titoli autentici che iniziano con un numero (es. "21 Guns", "7 Rings", "505 - Arctic Monkeys",
+     * "505 - Remastered 2013", "7 - Acoustic").
      */
     private val LEADING_TRACK_NUMBER_REGEX = Regex(
-        """^(?:\d{1,2}[-_.]\d{1,3}(?:\s*[-_.]+\s*|\s+)|\d{1,3}\s*[-_.]+\s*|0\d{1,2}\s+)"""
+        """(?i)^(?:\d{1,2}[-_.](?:0\d{1,2}|[1-9]\d?)(?:\s*+[-_.]++\s*+|\s++)|(?:0\d{1,2}|[1-9]\d?)\s*+[-_.]++\s*+(?!(?:remaster(?:ed)?|live|remix|mix|edit|radio\s*edit|extended|acoustic|instrumental|karaoke|demo|version|ver\.?|part|pt\.?|bonus\s*track|sped\s*up|slowed|explicit|clean)\b)|0\d{1,2}\s++(?!(?:remaster(?:ed)?|live|remix|mix|edit|acoustic|demo|version)\b))"""
     )
 
     private val QUALITY_AND_BITRATE_REGEX = Regex(
@@ -243,7 +244,9 @@ object QuerySanitizer {
         return abs(actualSec - candidateDurationSec) <= toleranceSec
     }
 
-    private val FILENAME_TRACK_NUM_REGEX = Regex("""^(?:(\d{1,2})[-_.])?(\d{1,3})\s*[-_.]+\s*""")
+    private val FILENAME_TRACK_NUM_REGEX = Regex(
+        """(?i)^(?:(\d{1,2})[-_.])?(0\d{1,2}|[1-9]\d?)\s*+[-_.]++\s*+(?!(?:remaster(?:ed)?|live|remix|mix|edit|radio\s*edit|extended|acoustic|instrumental|karaoke|demo|version|ver\.?|part|pt\.?|bonus\s*track|sped\s*up|slowed|explicit|clean)\b)"""
+    )
     private val FILENAME_ZERO_PADDED_TRACK_NUM_REGEX = Regex("""^(?:(\d{1,2})[-_.])?(0\d{1,2})\s+""")
     private val NON_ALPHANUM_SPACE_REGEX = Regex("""[^a-z0-9\s]""")
     private val FEAT_PARENS_PREFIX_REGEX = Regex("""[\(\[]\s*(feat\.?|ft\.?|featuring|with)\s+""", RegexOption.IGNORE_CASE)

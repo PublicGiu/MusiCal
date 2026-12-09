@@ -1,6 +1,7 @@
 package com.example.musicplayer.data.tagger.writer
 
 import android.graphics.BitmapFactory
+import android.util.Log
 import com.example.musicplayer.data.tagger.model.EnrichedMetadata
 import com.example.musicplayer.data.tagger.repository.EnricherOptions
 import org.jaudiotagger.audio.AudioFileIO
@@ -196,6 +197,7 @@ object AudioTagWriter {
             audioFile.commit()
             true
         } catch (e: Exception) {
+            Log.e("AudioTagWriter", "writeTags failed for ${file.name}", e)
             e.printStackTrace()
             false
         }

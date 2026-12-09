@@ -658,6 +658,7 @@ fun ArtistDetailSheet(
         ArtistBiographyDialog(
             artistName = displayArtistName,
             artistInfo = artistInfo,
+            fallbackPhotoModel = artistCoverUri,
             onDismissRequest = { showBiographyDialog = false }
         )
     }
@@ -671,7 +672,10 @@ fun ArtistDetailSheet(
             isCustomBio = artistInfo?.isCustomBio == true,
             artistAlbums = artistAlbums,
             onDismissRequest = { showEditSheet = false },
-            onSavePhoto = { photoUri, albumArtUri, resetPhoto ->
+            onSaveChanges = { photoUri, albumArtUri, resetPhoto, newBio, resetBio ->
+                val initialBioTrimmed = artistInfo?.biography?.trim().orEmpty()
+                val newBioTrimmed = newBio?.trim().orEmpty()
+                val bioActuallyChanged = newBioTrimmed != initialBioTrimmed
                 coroutineScope.launch {
                     when {
                         resetPhoto -> artistInfoRepository?.resetCustomArtistPhoto(
@@ -682,17 +686,13 @@ fun ArtistDetailSheet(
                         photoUri != null -> artistInfoRepository?.setCustomArtistPhoto(displayArtistName, photoUri)
                         albumArtUri != null -> artistInfoRepository?.setCustomArtistAlbumCover(displayArtistName, albumArtUri)
                     }
-                }
-            },
-            onSaveBio = { newBio, resetBio ->
-                coroutineScope.launch {
                     if (resetBio) {
                         artistInfoRepository?.resetCustomArtistBio(
                             artistName = displayArtistName,
                             referenceTrackTitles = referenceTrackTitles,
                             referenceAlbumTitles = referenceAlbumTitles
                         )
-                    } else if (newBio != artistInfo?.biography) {
+                    } else if (bioActuallyChanged) {
                         artistInfoRepository?.setCustomArtistBio(displayArtistName, newBio)
                     }
                 }

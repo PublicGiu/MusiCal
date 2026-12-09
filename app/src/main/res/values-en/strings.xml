@@ -242,6 +242,7 @@
     <string name="artist_bio_title">Biography</string>
     <string name="artist_bio_read_more">Tap to read full biography</string>
     <string name="artist_bio_source">Source: %s</string>
+    <string name="artist_bio_source_custom">Custom</string>
     <string name="artist_bio_loading">Loading artist info…</string>
     <string name="search_artists_found">Artists (%d)</string>
     <string name="artist_search_subtitle_single">%1$d song • %2$s</string>

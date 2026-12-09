@@ -225,7 +225,8 @@ class MetadataEnricherRepository(
                         shouldAssignUnreleasedAlbum -> "Non trovato su Deezer (Unreleased)"
                         lrclibRes != null -> "LRCLIB ( Metadati locali preservati )"
                         else -> "Metadati locali preservati"
-                    }
+                    },
+                    rawAlbum = if (shouldAssignUnreleasedAlbum) UNRELEASED_ALBUM_TITLE else track.album
                 )
                 return@withContext Result.success(Pair(fallbackMetadata, deezerSearchRes))
             }
@@ -443,8 +444,25 @@ class MetadataEnricherRepository(
         val matchedMap = mutableMapOf<Long, com.example.musicplayer.data.tagger.model.DeezerAlbumTrackInfo>()
         val remainingOfficial = officialTracks.toMutableList()
 
-        // Passata 1: corrispondenza per titolo esatto o sanitizzato
+        // Passata 1A: corrispondenza rigorosa per titolo (evita inversioni tra "Song" e "Song (Interlude)" / "Song Pt. 2")
         for (local in localTracks) {
+            val cleanedFileTitle = QuerySanitizer.cleanFileName(local.displayName).title
+            val cleanedTagTitle = QuerySanitizer.extractFallbackArtistAndTitle(local.title)?.second
+            val isTitleDirty = QuerySanitizer.isTitleUnknownOrDirty(local.title, local.displayName, local.artist, local.albumArtist)
+            val strictCandidate = remainingOfficial.firstOrNull { off ->
+                QuerySanitizer.strictSearchTitlesMatch(local.title, off.title) ||
+                    (cleanedTagTitle != null && QuerySanitizer.strictSearchTitlesMatch(cleanedTagTitle, off.title)) ||
+                    (isTitleDirty && QuerySanitizer.strictSearchTitlesMatch(cleanedFileTitle, off.title))
+            }
+            if (strictCandidate != null) {
+                matchedMap[local.id] = strictCandidate
+                remainingOfficial.remove(strictCandidate)
+            }
+        }
+
+        // Passata 1B: corrispondenza elastica per le tracce non ancora agganciate
+        for (local in localTracks) {
+            if (local.id in matchedMap) continue
             val cleanedFileTitle = QuerySanitizer.cleanFileName(local.displayName).title
             val cleanedTagTitle = QuerySanitizer.extractFallbackArtistAndTitle(local.title)?.second
             val isTitleDirty = QuerySanitizer.isTitleUnknownOrDirty(local.title, local.displayName, local.artist, local.albumArtist)
@@ -591,7 +609,8 @@ class MetadataEnricherRepository(
             syncedLyrics = syncedLyrics,
             isInstrumental = isInstrumental,
             recordType = albumDetailRes?.recordType,
-            source = "Deezer + LRCLIB"
+            source = "Deezer + LRCLIB",
+            rawAlbum = rawAlbumTitle
         )
     }
 
@@ -687,9 +706,21 @@ class MetadataEnricherRepository(
                 }
             }
 
-            // 3. Se si dà priorità agli album in studio, lieve penalità per i singoli omonimi del brano
-            if (options.prioritizeStudioAlbum && c.albumTitle.equals(c.titleShort, ignoreCase = true)) {
-                penalty += 8L
+            // 3. Se si dà priorità agli album in studio, penalità per singoli omonimi (incluso "- Single") e compilation generiche
+            if (options.prioritizeStudioAlbum) {
+                val strippedSingleAlbum = c.albumTitle.replace(SINGLE_RELEASE_SUFFIX_REGEX, "").trim()
+                val isSingleSameAsTrack = c.albumTitle.equals(c.titleShort, ignoreCase = true) ||
+                    c.albumTitle.equals(c.title, ignoreCase = true) ||
+                    strippedSingleAlbum.equals(c.titleShort, ignoreCase = true) ||
+                    strippedSingleAlbum.equals(c.title, ignoreCase = true)
+                if (isSingleSameAsTrack) {
+                    penalty += 8L
+                }
+                val isGenericHitsCompilation = COMPILATION_ALBUM_REGEX.containsMatchIn(c.albumTitle) &&
+                    (!hasKnownLocalAlbum || !QuerySanitizer.titlesMatch(normalizedLocalAlbum, c.albumTitle))
+                if (isGenericHitsCompilation) {
+                    penalty += 12L
+                }
             }
 
             penalty
@@ -697,6 +728,14 @@ class MetadataEnricherRepository(
     }
 
     companion object {
+        private val SINGLE_RELEASE_SUFFIX_REGEX = Regex(
+            """(?i)\s*(?:[-–—]\s*single|[\(\[]\s*single(?:\s+version)?\s*[\)\]])$"""
+        )
+
+        private val COMPILATION_ALBUM_REGEX = Regex(
+            """(?i)\b(?:greatest\s+hits|the\s+best\s+of|best\s+of\b|top\s+hits|100\s+hits|50\s+hits|summer\s+hits|party\s+hits|hit\s+mania|now\s+that'?s\s+what\s+i\s+call)\b"""
+        )
+
         private val CHANNEL_OR_UPLOADER_ARTIST_REGEX = Regex(
             """(?i)\b(leaks?|archive|vault|unreleased|topic|channel|uploads?|reupload|bootlegs?|snippets?|edits?|type\s+beats?|instrumentals?)\b"""
         )

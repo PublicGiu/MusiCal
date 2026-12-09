@@ -2,7 +2,18 @@ package com.example.musicplayer.data.tagger
 
 import android.net.Uri
 import com.example.musicplayer.data.AudioTrack
+import com.example.musicplayer.data.tagger.client.DeezerApiClient
+import com.example.musicplayer.data.tagger.model.DeezerAlbumTrackInfo
+import com.example.musicplayer.data.tagger.model.EnrichedMetadata
+import com.example.musicplayer.data.tagger.repository.MetadataEnricherRepository
 import com.example.musicplayer.data.tagger.sanitizer.QuerySanitizer
+import kotlinx.coroutines.runBlocking
+import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -126,5 +137,129 @@ class QuerySanitizerTest {
         assertTrue(QuerySanitizer.titlesMatch("Get Lucky", "Get Lucky (feat. Pharrell Williams)"))
         // Titoli completamente differenti
         assertFalse(QuerySanitizer.titlesMatch("Aerodynamic", "Digital Love"))
+    }
+
+    @Test
+    fun testNumericSongTitlesWithVersionOrReversedArtistAreNotCorrupted() {
+        val mockUri = Mockito.mock(Uri::class.java)
+        val remasteredNumericTrack = AudioTrack(
+            id = 505L,
+            title = "505 - Remastered 2013",
+            artist = "Arctic Monkeys",
+            duration = 253_000L,
+            uri = mockUri,
+            displayName = "505 - Remastered 2013.mp3"
+        )
+        assertFalse(
+            QuerySanitizer.isTitleUnknownOrDirty(
+                remasteredNumericTrack.title,
+                remasteredNumericTrack.displayName,
+                remasteredNumericTrack.artist
+            )
+        )
+        val (artist1, title1) = QuerySanitizer.getEffectiveSearchTerms(remasteredNumericTrack)
+        assertEquals("Arctic Monkeys", artist1)
+        assertEquals("505 - Remastered 2013", title1)
+
+        val acousticSingleDigit = AudioTrack(
+            id = 7L,
+            title = "7 - Acoustic",
+            artist = "Catfish and the Bottlemen",
+            duration = 230_000L,
+            uri = mockUri,
+            displayName = "7 - Acoustic.mp3"
+        )
+        assertEquals("7 - Acoustic", QuerySanitizer.cleanRawString(acousticSingleDigit.title))
+        assertEquals(null, QuerySanitizer.extractTrackNumberFromFileName("7 - Acoustic.mp3"))
+
+        val reversedNumeric = QuerySanitizer.extractReversedTitleAndArtist("505 - Arctic Monkeys")
+        assertEquals("Arctic Monkeys" to "505", reversedNumeric)
+    }
+
+    @Test
+    fun testAlignAlbumTracksStrictFirstPreventsPrefixSwap() {
+        val mockUri = Mockito.mock(Uri::class.java)
+        val mainTrack = AudioTrack(
+            id = 10L,
+            title = "All of the Lights",
+            artist = "Kanye West",
+            duration = 299_000L,
+            uri = mockUri
+        )
+        val interludeTrack = AudioTrack(
+            id = 11L,
+            title = "All of the Lights (Interlude)",
+            artist = "Kanye West",
+            duration = 62_000L,
+            uri = mockUri
+        )
+        // Nella tracklist ufficiale l'Interlude (pos. 4) precede il brano principale (pos. 5)
+        val official = listOf(
+            DeezerAlbumTrackInfo(id = 1004L, title = "All of the Lights (Interlude)", trackPosition = 4, diskNumber = 1),
+            DeezerAlbumTrackInfo(id = 1005L, title = "All of the Lights", trackPosition = 5, diskNumber = 1)
+        )
+
+        val repo = MetadataEnricherRepository()
+        val aligned = repo.alignAlbumTracks(listOf(mainTrack, interludeTrack), official)
+        assertEquals(5, aligned[10L]?.trackPosition)
+        assertEquals(4, aligned[11L]?.trackPosition)
+    }
+
+    @Test
+    fun testDeezerAlbumDetailRetriesQuotaErrorAndCachesByAlbumId() = runBlocking {
+        var albumApiHits = 0
+        val mockHttp = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                albumApiHits++
+                val body = if (albumApiHits == 1) {
+                    """{"error":{"type":"Exception","message":"Quota limit exceeded","code":4}}"""
+                } else {
+                    """
+                    {
+                      "id": 777,
+                      "title": "After Hours (Deluxe)",
+                      "release_date": "2020-03-20",
+                      "record_type": "album",
+                      "nb_tracks": 1,
+                      "artist": { "name": "The Weeknd" },
+                      "genres": { "data": [{ "name": "R&B" }] },
+                      "tracks": { "data": [{ "id": 1, "title": "Blinding Lights", "track_position": 9, "disk_number": 1 }] }
+                    }
+                    """.trimIndent()
+                }
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(body.toResponseBody("application/json".toMediaType()))
+                    .build()
+            })
+            .build()
+
+        val client = DeezerApiClient(client = mockHttp, rateLimitBaseDelayMs = 1L)
+        val firstRes = client.getAlbumDetail(777L)
+        assertTrue(firstRes.isSuccess)
+        assertEquals("After Hours (Deluxe)", firstRes.getOrNull()?.title)
+        assertEquals(2, albumApiHits) // 1 quota error + 1 retry riuscito
+
+        // Seconda chiamata sullo stesso albumId: servita dalla cache in-memory (0 chiamate HTTP aggiuntive)
+        val secondRes = client.getAlbumDetail(777L)
+        assertTrue(secondRes.isSuccess)
+        assertEquals("After Hours (Deluxe)", secondRes.getOrNull()?.title)
+        assertEquals(2, albumApiHits)
+    }
+
+    @Test
+    fun testEnrichedMetadataResolveAlbumForNormalizationToggle() {
+        val meta = EnrichedMetadata(
+            title = "Blinding Lights",
+            artist = "The Weeknd",
+            album = "After Hours",
+            albumArtist = "The Weeknd",
+            rawAlbum = "After Hours (Deluxe Edition)"
+        )
+        assertEquals("After Hours", meta.resolveAlbumForNormalization(normalizeAlbum = true))
+        assertEquals("After Hours (Deluxe Edition)", meta.resolveAlbumForNormalization(normalizeAlbum = false))
     }
 }

@@ -731,8 +731,12 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     fun startTrackEnrichment(track: AudioTrack) = metadataEnricherCoordinator.startTrackEnrichment(track)
     fun selectAlternativeCandidate(track: AudioTrack, candidate: DeezerSearchTrack, options: EnricherOptions) =
         metadataEnricherCoordinator.selectAlternativeCandidate(track, candidate, options)
-    fun searchCustomTrackEnrichment(track: AudioTrack, customTitle: String, customArtist: String) =
-        metadataEnricherCoordinator.searchCustomTrackEnrichment(track, customTitle, customArtist)
+    fun searchCustomTrackEnrichment(
+        track: AudioTrack,
+        customTitle: String,
+        customArtist: String,
+        options: EnricherOptions? = null
+    ) = metadataEnricherCoordinator.searchCustomTrackEnrichment(track, customTitle, customArtist, options)
     fun adjustLyricsOffset(offsetDeltaMs: Long) =
         metadataEnricherCoordinator.adjustLyricsOffset(_currentTrack.value, offsetDeltaMs)
     fun fetchLyricsOnlyForTrack(track: AudioTrack) =
@@ -750,6 +754,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     fun applyAlbumEnrichment(album: Album, tracksEnriched: Map<Long, EnrichedMetadata>, options: EnricherOptions) =
         metadataEnricherCoordinator.applyAlbumEnrichment(album, tracksEnriched, options)
     fun onWritePermissionResult(isGranted: Boolean) = metadataEnricherCoordinator.onWritePermissionResult(isGranted)
+    fun retryEnricher() = metadataEnricherCoordinator.retryLastAction()
     fun closeEnricher() = metadataEnricherCoordinator.closeEnricher()
 
     fun scanAndOrganizeUnreleasedTracks() {

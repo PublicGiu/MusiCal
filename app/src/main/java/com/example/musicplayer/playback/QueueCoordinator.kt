@@ -966,6 +966,20 @@ class QueueCoordinator(
                 onTrackPlaySessionStarted(id, controller?.currentPosition?.coerceAtLeast(0L) ?: 0L)
                 recordRecentTrack(id)
             }
+            if (shouldTransitionContextToAutoplay(
+                    isCustomContextActive = isCustomContextActive,
+                    activeContextTrackIds = activeContextTracks.mapTo(HashSet()) { it.id },
+                    repeatMode = _repeatMode.value,
+                    stepsForward = stepsForward,
+                    userQueueSize = _userQueue.value.size,
+                    newTrackId = current.id
+                )
+            ) {
+                _playbackContext.value = PlaybackContext.Library
+                isCustomContextActive = false
+                activeContextTracks = emptyList()
+            }
+
             onLastFmTrackStarted(current)
             onSavePlaybackState()
 
@@ -1237,4 +1251,27 @@ internal fun generateFreshAutoplayBatch(
     }
 
     return result.take(count)
+}
+
+/**
+ * Determina se una transizione di brano ha lasciato il contesto personalizzato
+ * (Album / Playlist / Artista) per entrare nella riproduzione continua (autoplay).
+ *
+ * Restituisce `false` quando il brano proviene dalla coda manuale utente (`_userQueue`),
+ * quando il brano appartiene ancora al contesto attivo, quando la ripetizione è attiva
+ * oppure quando l'utente torna indietro nella cronologia.
+ */
+internal fun shouldTransitionContextToAutoplay(
+    isCustomContextActive: Boolean,
+    activeContextTrackIds: Set<Long>,
+    repeatMode: Int,
+    stepsForward: Int,
+    userQueueSize: Int,
+    newTrackId: Long
+): Boolean {
+    if (!isCustomContextActive || activeContextTrackIds.isEmpty()) return false
+    if (repeatMode != Player.REPEAT_MODE_OFF) return false
+    if (stepsForward <= 0) return false
+    if (stepsForward <= userQueueSize) return false
+    return newTrackId !in activeContextTrackIds
 }

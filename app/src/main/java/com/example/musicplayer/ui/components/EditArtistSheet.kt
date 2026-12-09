@@ -74,8 +74,9 @@ fun EditArtistSheet(
     isCustomBio: Boolean,
     artistAlbums: List<Album>,
     onDismissRequest: () -> Unit,
-    onSavePhoto: ((photoUri: Uri?, albumArtUri: Uri?, resetPhoto: Boolean) -> Unit),
-    onSaveBio: ((newBio: String?, resetBio: Boolean) -> Unit)
+    onSavePhoto: ((photoUri: Uri?, albumArtUri: Uri?, resetPhoto: Boolean) -> Unit) = { _, _, _ -> },
+    onSaveBio: ((newBio: String?, resetBio: Boolean) -> Unit) = { _, _ -> },
+    onSaveChanges: ((photoUri: Uri?, albumArtUri: Uri?, resetPhoto: Boolean, newBio: String?, resetBio: Boolean) -> Unit)? = null
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
@@ -145,8 +146,12 @@ fun EditArtistSheet(
 
                 Button(
                     onClick = {
-                        onSavePhoto(selectedPhotoUri, selectedAlbumArtUri, resetPhotoFlag)
-                        onSaveBio(bioText, resetBioFlag)
+                        if (onSaveChanges != null) {
+                            onSaveChanges(selectedPhotoUri, selectedAlbumArtUri, resetPhotoFlag, bioText, resetBioFlag)
+                        } else {
+                            onSavePhoto(selectedPhotoUri, selectedAlbumArtUri, resetPhotoFlag)
+                            onSaveBio(bioText, resetBioFlag)
+                        }
                         onDismissRequest()
                     },
                     colors = ButtonDefaults.buttonColors(

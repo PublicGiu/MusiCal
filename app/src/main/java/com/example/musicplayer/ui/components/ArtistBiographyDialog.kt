@@ -55,7 +55,8 @@ import com.example.musicplayer.ui.theme.LocalMusicVioletNeon
 fun ArtistBiographyDialog(
     artistName: String,
     artistInfo: ArtistInfo?,
-    onDismissRequest: () -> Unit
+    onDismissRequest: () -> Unit,
+    fallbackPhotoModel: Any? = null
 ) {
     Dialog(
         onDismissRequest = onDismissRequest,
@@ -103,7 +104,8 @@ fun ArtistBiographyDialog(
                         .navigationBarsPadding(),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    // Foto Profilo circolare grande in alta definizione
+                    // Foto Profilo circolare grande in alta definizione (con fallback copertina locale)
+                    val photoModel: Any? = artistInfo?.photoUrl?.takeIf { it.isNotBlank() } ?: fallbackPhotoModel
                     Box(
                         modifier = Modifier
                             .size(120.dp)
@@ -113,9 +115,9 @@ fun ArtistBiographyDialog(
                             .border(2.dp, LocalMusicVioletNeon.copy(alpha = 0.85f), CircleShape),
                         contentAlignment = Alignment.Center
                     ) {
-                        if (!artistInfo?.photoUrl.isNullOrBlank()) {
+                        if (photoModel != null) {
                             AsyncImage(
-                                model = artistInfo?.photoUrl,
+                                model = photoModel,
                                 contentDescription = artistName,
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize()
@@ -165,6 +167,21 @@ fun ArtistBiographyDialog(
                                     ),
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
+
+                                Spacer(modifier = Modifier.height(16.dp))
+
+                                val rawSource = artistInfo?.source
+                                val sourceName = when {
+                                    rawSource.isNullOrBlank() -> "Wikipedia"
+                                    rawSource.equals("Personalizzata", ignoreCase = true) ->
+                                        stringResource(R.string.artist_bio_source_custom)
+                                    else -> rawSource
+                                }
+                                Text(
+                                    text = stringResource(R.string.artist_bio_source, sourceName),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f)
+                                )
                             } else {
                                 Text(
                                     text = stringResource(R.string.artist_bio_loading),
@@ -172,15 +189,6 @@ fun ArtistBiographyDialog(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
-
-                            Spacer(modifier = Modifier.height(16.dp))
-
-                            val sourceName = artistInfo?.source ?: "Wikipedia"
-                            Text(
-                                text = stringResource(R.string.artist_bio_source, sourceName),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f)
-                            )
                         }
                     }
 

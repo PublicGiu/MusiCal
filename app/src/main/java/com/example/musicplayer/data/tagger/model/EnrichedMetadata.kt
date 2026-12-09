@@ -1,5 +1,7 @@
 package com.example.musicplayer.data.tagger.model
 
+import com.example.musicplayer.data.tagger.sanitizer.QuerySanitizer
+
 /**
  * Modello unificato contenente tutti i metadati arricchiti ricavati da Deezer, LRCLIB e Last.fm.
  */
@@ -19,11 +21,25 @@ data class EnrichedMetadata(
     val isInstrumental: Boolean = false, // Traccia puramente strumentale priva di parte vocale
     val recordType: String? = null,    // Tipo di rilascio ("album", "ep", "single", "compile")
     val isUnreleased: Boolean = false, // Brano non presente su Deezer / classificato come Unreleased
-    val source: String = "Deezer + LRCLIB"
+    val source: String = "Deezer + LRCLIB",
+    val rawAlbum: String? = null  // Titolo album originale non normalizzato (es. con suffisso Deluxe/Remastered)
 ) {
     val hasSyncedLyrics: Boolean get() = !syncedLyrics.isNullOrBlank()
     val hasPlainLyrics: Boolean get() = !plainLyrics.isNullOrBlank()
     val hasCover: Boolean get() = coverBytes != null && coverBytes.isNotEmpty()
+
+    /**
+     * Restituisce il titolo dell'album coerente con l'opzione [normalizeAlbum] (rimuovendo o
+     * ripristinando eventuali suffissi di edizione/remaster provenienti da [rawAlbum]).
+     */
+    fun resolveAlbumForNormalization(normalizeAlbum: Boolean): String {
+        val baseRaw = rawAlbum?.takeIf { it.isNotBlank() } ?: album
+        return if (normalizeAlbum) {
+            QuerySanitizer.normalizeAlbumTitle(baseRaw).ifBlank { album }
+        } else {
+            baseRaw
+        }
+    }
 
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -50,6 +66,7 @@ data class EnrichedMetadata(
         if (recordType != other.recordType) return false
         if (isUnreleased != other.isUnreleased) return false
         if (source != other.source) return false
+        if (rawAlbum != other.rawAlbum) return false
 
         return true
     }
@@ -71,6 +88,7 @@ data class EnrichedMetadata(
         result = 31 * result + (recordType?.hashCode() ?: 0)
         result = 31 * result + isUnreleased.hashCode()
         result = 31 * result + source.hashCode()
+        result = 31 * result + (rawAlbum?.hashCode() ?: 0)
         return result
     }
 }

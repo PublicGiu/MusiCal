@@ -90,7 +90,8 @@ class MetadataEnricherCoordinator(
     private data class PendingWrite(
         val file: File,
         val metadata: EnrichedMetadata,
-        val includeLyrics: Boolean
+        val includeLyrics: Boolean,
+        val embedCover: Boolean
     )
 
     private val pendingWrites = ConcurrentHashMap<AudioTrack, PendingWrite>()
@@ -100,6 +101,8 @@ class MetadataEnricherCoordinator(
     private var lyricsLoadJob: Job? = null
     private var lyricsOnlineFetchJob: Job? = null
     private var activeOnlineLyricsTrackId: Long? = null
+    private var lastRetryAction: (() -> Unit)? = null
+    private var fallbackReviewStateOnError: EnricherUiState? = null
 
     init {
         scope.launch(Dispatchers.IO) {
@@ -194,6 +197,8 @@ class MetadataEnricherCoordinator(
 
     fun startTrackEnrichment(track: AudioTrack) {
         activeSearchJob?.cancel()
+        fallbackReviewStateOnError = null
+        lastRetryAction = { startTrackEnrichment(track) }
         _enricherState.value = EnricherUiState.Loading("Ricerca metadati Deezer e testi LRCLIB...")
         activeSearchJob = scope.launch {
             val result = enricherRepository.enrichTrackWithCandidates(track, EnricherOptions())
@@ -221,6 +226,10 @@ class MetadataEnricherCoordinator(
         val currentReviewTrack = _enricherState.value as? EnricherUiState.ReviewTrack
         val currentCandidates = currentReviewTrack?.candidates.orEmpty()
         val parentAlbum = currentReviewTrack?.parentAlbumState
+        if (currentReviewTrack != null) {
+            fallbackReviewStateOnError = currentReviewTrack.copy(options = options)
+        }
+        lastRetryAction = { selectAlternativeCandidate(track, candidate, options) }
         _enricherState.value = EnricherUiState.Loading(
             message = "Caricamento dettagli da Deezer...",
             parentAlbumState = parentAlbum
@@ -229,6 +238,7 @@ class MetadataEnricherCoordinator(
             val res = enricherRepository.enrichFromCandidate(track, candidate, options)
             res.fold(
                 onSuccess = { enriched ->
+                    fallbackReviewStateOnError = null
                     _enricherState.value = EnricherUiState.ReviewTrack(
                         track = track,
                         enriched = enriched,
@@ -250,12 +260,17 @@ class MetadataEnricherCoordinator(
     fun searchCustomTrackEnrichment(
         track: AudioTrack,
         customTitle: String,
-        customArtist: String
+        customArtist: String,
+        optionsOverride: EnricherOptions? = null
     ) {
         activeSearchJob?.cancel()
         val currentReviewTrack = _enricherState.value as? EnricherUiState.ReviewTrack
         val parentAlbum = currentReviewTrack?.parentAlbumState
-        val currentOptions = currentReviewTrack?.options ?: EnricherOptions()
+        val currentOptions = optionsOverride ?: currentReviewTrack?.options ?: EnricherOptions()
+        if (currentReviewTrack != null) {
+            fallbackReviewStateOnError = currentReviewTrack.copy(options = currentOptions)
+        }
+        lastRetryAction = { searchCustomTrackEnrichment(track, customTitle, customArtist, currentOptions) }
         _enricherState.value = EnricherUiState.Loading(
             message = "Ricerca personalizzata...",
             parentAlbumState = parentAlbum
@@ -265,6 +280,10 @@ class MetadataEnricherCoordinator(
             candidatesRes.fold(
                 onSuccess = { candidates ->
                     if (candidates.isEmpty()) {
+                        // Se la query manuale non ha trovato risultati, "Riprova" riporta alla scheda di revisione brano
+                        fallbackReviewStateOnError?.let { prevReview ->
+                            lastRetryAction = { _enricherState.value = prevReview }
+                        }
                         _enricherState.value = EnricherUiState.Error(
                             message = "Nessun risultato trovato per '$customTitle - $customArtist'",
                             parentAlbumState = parentAlbum
@@ -273,6 +292,7 @@ class MetadataEnricherCoordinator(
                         val best = candidates.first()
                         val enriched = enricherRepository.enrichFromCandidate(track, best, currentOptions).getOrNull()
                         if (enriched != null) {
+                            fallbackReviewStateOnError = null
                             _enricherState.value = EnricherUiState.ReviewTrack(
                                 track = track,
                                 enriched = enriched,
@@ -295,6 +315,29 @@ class MetadataEnricherCoordinator(
                     )
                 }
             )
+        }
+    }
+
+    /**
+     * Esegue il tentativo di recupero dall'ultimo errore occorso nell'Auto-Tagger
+     * (rieseguendo l'ultima ricerca/scrittura o ripristinando la schermata di revisione precedente).
+     */
+    fun retryLastAction() {
+        val action = lastRetryAction
+        if (action != null) {
+            action.invoke()
+            return
+        }
+        val fallback = fallbackReviewStateOnError
+        if (fallback != null) {
+            _enricherState.value = fallback
+            return
+        }
+        val currentError = _enricherState.value as? EnricherUiState.Error
+        if (currentError?.parentAlbumState != null) {
+            returnToAlbumFromTrackEditor()
+        } else {
+            closeEnricher()
         }
     }
 
@@ -450,6 +493,8 @@ class MetadataEnricherCoordinator(
 
     fun startAlbumEnrichment(album: Album, separateAlbums: Boolean? = null) {
         activeSearchJob?.cancel()
+        fallbackReviewStateOnError = null
+        lastRetryAction = { startAlbumEnrichment(album, separateAlbums) }
         val shouldSeparate = separateAlbums ?: (album.isMixedOrGeneric() || isUnreleasedAlbumTitle(album.title))
         _enricherState.value = EnricherUiState.Loading(
             if (shouldSeparate) "Analisi brani e separazione in album distinti..."
@@ -482,9 +527,11 @@ class MetadataEnricherCoordinator(
                         artist = track.artist,
                         album = track.album,
                         albumArtist = QuerySanitizer.extractPrimaryAlbumArtist(track.albumArtist.ifBlank { track.artist })
-                .ifBlank { track.albumArtist.ifBlank { track.artist } },
+                            .ifBlank { track.albumArtist.ifBlank { track.artist } },
                         trackNumber = inferredNum,
-                        discNumber = track.discNumber.coerceAtLeast(1)
+                        discNumber = track.discNumber.coerceAtLeast(1),
+                        genre = track.genre.takeIf { it.isNotBlank() },
+                        rawAlbum = track.album
                     )
                     individualMap[track.id] = res ?: fallback
                 }
@@ -702,10 +749,12 @@ class MetadataEnricherCoordinator(
                     ?: (if (indBelongsToUnifiedAlbum) ind.discNumber?.takeIf { it > 0 } else null)
                     ?: 1
 
+                val normalizedUnifiedAlbumTitle = QuerySanitizer.normalizeAlbumTitle(resolvedUnifiedAlbumTitle)
+                    .ifBlank { resolvedUnifiedAlbumTitle }
                 unifiedMap[track.id] = ind.copy(
                     title = resolvedTitle,
                     artist = resolvedArtist,
-                    album = resolvedUnifiedAlbumTitle,
+                    album = normalizedUnifiedAlbumTitle,
                     albumArtist = resolvedUnifiedAlbumArtist,
                     coverUrl = finalCoverUrl,
                     coverBytes = finalCoverBytes,
@@ -713,7 +762,8 @@ class MetadataEnricherCoordinator(
                     genre = finalGenre ?: ind.genre,
                     trackNumber = resolvedTrackNumber,
                     discNumber = resolvedDiscNumber,
-                    isUnreleased = isUnreleasedAlbumTitle(resolvedUnifiedAlbumTitle)
+                    isUnreleased = isUnreleasedAlbumTitle(resolvedUnifiedAlbumTitle),
+                    rawAlbum = resolvedUnifiedAlbumTitle
                 )
             }
 
@@ -794,21 +844,38 @@ class MetadataEnricherCoordinator(
         options: EnricherOptions
     ) {
         activeWriteJob?.cancel()
+        val prevReview = (_enricherState.value as? EnricherUiState.ReviewTrack)
+            ?.copy(enriched = metadata, options = options)
+        if (prevReview != null) {
+            fallbackReviewStateOnError = prevReview
+            lastRetryAction = { _enricherState.value = prevReview }
+        } else {
+            lastRetryAction = { applyTrackEnrichment(track, metadata, options) }
+        }
         _enricherState.value = EnricherUiState.Writing(1, 1, metadata.title)
         activeWriteJob = scope.launch {
+            val normalizedMeta = metadata.copy(
+                album = if (options.normalizeAlbum && !metadata.rawAlbum.isNullOrBlank() &&
+                    metadata.album.equals(metadata.rawAlbum, ignoreCase = true)
+                ) {
+                    QuerySanitizer.normalizeAlbumTitle(metadata.album).ifBlank { metadata.album }
+                } else {
+                    metadata.album
+                }
+            )
             val effectiveMeta = if (
                 options.embedCover &&
-                (metadata.coverBytes == null || metadata.coverBytes.isEmpty()) &&
-                !metadata.coverUrl.isNullOrBlank()
+                (normalizedMeta.coverBytes == null || normalizedMeta.coverBytes.isEmpty()) &&
+                !normalizedMeta.coverUrl.isNullOrBlank()
             ) {
-                val downloaded = enricherRepository.downloadImage(metadata.coverUrl).getOrNull()
+                val downloaded = enricherRepository.downloadImage(normalizedMeta.coverUrl).getOrNull()
                 if (downloaded != null && downloaded.isNotEmpty()) {
-                    metadata.copy(coverBytes = downloaded)
+                    normalizedMeta.copy(coverBytes = downloaded)
                 } else {
-                    metadata
+                    normalizedMeta
                 }
             } else {
-                metadata
+                normalizedMeta
             }
 
             val preparedFile = storageWriteManager.prepareTrackInCache(track, effectiveMeta, options)
@@ -822,7 +889,12 @@ class MetadataEnricherCoordinator(
             }
 
             clearPendingWrites()
-            pendingWrites[track] = PendingWrite(preparedFile, effectiveMeta, options.includeLyrics)
+            pendingWrites[track] = PendingWrite(
+                file = preparedFile,
+                metadata = effectiveMeta,
+                includeLyrics = options.includeLyrics,
+                embedCover = options.embedCover
+            )
 
             val effectiveUri = storageWriteManager.resolveEffectiveTrackUri(track)
             val intentSender = storageWriteManager.createWriteRequestIntentSender(listOf(effectiveUri))
@@ -843,6 +915,13 @@ class MetadataEnricherCoordinator(
     ) {
         activeWriteJob?.cancel()
         val currentAlbumState = _enricherState.value as? EnricherUiState.ReviewAlbum
+        if (currentAlbumState != null) {
+            val savedAlbumReview = currentAlbumState.copy(tracksEnriched = tracksEnriched, options = options)
+            fallbackReviewStateOnError = savedAlbumReview
+            lastRetryAction = { _enricherState.value = savedAlbumReview }
+        } else {
+            lastRetryAction = { applyAlbumEnrichment(album, tracksEnriched, options, movedOutTracks, trackCustomOptions) }
+        }
         val isSeparationMode = currentAlbumState?.isSeparationMode == true
         val customAlbumCoverBytes = currentAlbumState?.customAlbumCoverBytes?.takeIf { it.isNotEmpty() }
         val effectiveMovedOut = movedOutTracks ?: currentAlbumState?.movedOutTracks.orEmpty()
@@ -904,7 +983,12 @@ class MetadataEnricherCoordinator(
                         prepared.delete()
                         return@launch
                     }
-                    pendingWrites[track] = PendingWrite(prepared, meta, trackOpts.includeLyrics)
+                    pendingWrites[track] = PendingWrite(
+                        file = prepared,
+                        metadata = meta,
+                        includeLyrics = trackOpts.includeLyrics,
+                        embedCover = trackOpts.embedCover
+                    )
                     urisToAuthorize.add(storageWriteManager.resolveEffectiveTrackUri(track))
                 }
             }
@@ -929,7 +1013,12 @@ class MetadataEnricherCoordinator(
                             prepared.delete()
                             return@launch
                         }
-                        pendingWrites[movedTrack] = PendingWrite(prepared, movedMeta, trackOpts.includeLyrics)
+                        pendingWrites[movedTrack] = PendingWrite(
+                            file = prepared,
+                            metadata = movedMeta,
+                            includeLyrics = trackOpts.includeLyrics,
+                            embedCover = trackOpts.embedCover
+                        )
                         urisToAuthorize.add(storageWriteManager.resolveEffectiveTrackUri(movedTrack))
                     }
                 }
@@ -967,19 +1056,26 @@ class MetadataEnricherCoordinator(
         val total = snapshot.size
         var current = 0
         var successCount = 0
-        val appliedMetadataMap = snapshot.map { (track, pw) -> track.id to pw.metadata }.toMap()
+        val succeededMetadataMap = mutableMapOf<Long, EnrichedMetadata>()
 
         val unreleasedToMark = mutableListOf<AudioTrack>()
         val unreleasedArtistsById = mutableMapOf<Long, String>()
         val officialToUnmark = mutableListOf<AudioTrack>()
 
         snapshot.forEach { (track, pw) ->
-            val (file, metadata, includeLyrics) = pw
+            val (file, metadata, includeLyrics, embedCover) = pw
             current++
             _enricherState.value = EnricherUiState.Writing(current, total, metadata.title)
-            val ok = storageWriteManager.commitTrackWrite(track, file, metadata, includeLyrics)
+            val ok = storageWriteManager.commitTrackWrite(
+                track = track,
+                preparedFile = file,
+                metadata = metadata,
+                includeLyrics = includeLyrics,
+                embedCover = embedCover
+            )
             if (ok) {
                 successCount++
+                succeededMetadataMap[track.id] = metadata
                 if (metadata.isUnreleased || isUnreleasedAlbumTitle(metadata.album)) {
                     unreleasedToMark.add(track)
                     val mainArtist = extractMainArtist(metadata.albumArtist.ifBlank { metadata.artist })
@@ -992,6 +1088,13 @@ class MetadataEnricherCoordinator(
             }
         }
 
+        if (successCount == 0) {
+            _enricherState.value = EnricherUiState.Error(
+                "Impossibile completare il salvataggio dei metadati sui file audio."
+            )
+            return@withContext
+        }
+
         if (unreleasedToMark.isNotEmpty()) {
             UnreleasedTrackStore.markUnreleased(appContext, unreleasedToMark, unreleasedArtistsById)
         }
@@ -999,8 +1102,10 @@ class MetadataEnricherCoordinator(
             UnreleasedTrackStore.unmarkUnreleased(appContext, officialToUnmark)
         }
 
-        // Notifica il ViewModel per l'aggiornamento ottimistico in memoria e il ricaricamento asincrono della libreria
-        onReloadLibrary(appliedMetadataMap)
+        // Notifica il ViewModel solo per i brani effettivamente salvati su disco
+        onReloadLibrary(succeededMetadataMap)
+        fallbackReviewStateOnError = null
+        lastRetryAction = null
 
         _enricherState.value = EnricherUiState.Success(
             "Aggiornati con successo $successCount di $total brani!"
@@ -1162,6 +1267,8 @@ class MetadataEnricherCoordinator(
         activeSearchJob = null
         activeWriteJob?.cancel()
         activeWriteJob = null
+        lastRetryAction = null
+        fallbackReviewStateOnError = null
         clearPendingWrites()
         _enricherState.value = EnricherUiState.Idle
         _writeRequestIntentSender.value = null

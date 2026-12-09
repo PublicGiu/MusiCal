@@ -16,6 +16,7 @@ import com.example.musicplayer.data.PlaybackContext
 import com.example.musicplayer.data.Playlist
 import com.example.musicplayer.data.extractMainArtist
 import com.example.musicplayer.data.findAlbumForTrack
+import com.example.musicplayer.data.isCollabArtist
 import com.example.musicplayer.data.matchesArtist
 import com.example.musicplayer.ui.tagger.MetadataEnricherSheet
 import com.example.musicplayer.ui.MusicViewModel
@@ -132,28 +133,57 @@ fun MainModalsHost(
     val activeTrackForPlayer = currentTrack
     if (showFullScreenPlayer && activeTrackForPlayer != null) {
         val currentTrackArtist = activeTrackForPlayer.artist.trim()
-        val currentArtistTracks = remember(currentTrackArtist, tracks, activeTrackForPlayer) {
-            if (currentTrackArtist.isBlank()) {
+        val effectiveArtistKey = remember(currentTrackArtist) {
+            if (isCollabArtist(currentTrackArtist)) {
+                currentTrackArtist
+            } else {
+                extractMainArtist(currentTrackArtist).ifBlank { currentTrackArtist }
+            }
+        }
+        val currentArtistTracks = remember(effectiveArtistKey, tracks, activeTrackForPlayer) {
+            if (effectiveArtistKey.isBlank()) {
                 emptyList()
             } else {
-                val mainName = extractMainArtist(currentTrackArtist).ifBlank { currentTrackArtist }
-                tracks.filter { it.matchesArtist(mainName) }
+                tracks.filter { it.matchesArtist(effectiveArtistKey) }
                     .map { it.title }
                     .filter { it.isNotBlank() }
                     .ifEmpty { listOfNotNull(activeTrackForPlayer.title.takeIf { it.isNotBlank() }) }
                     .distinct()
             }
         }
-        val currentArtistAlbums = remember(currentTrackArtist, tracks, albums, activeTrackForPlayer) {
-            if (currentTrackArtist.isBlank()) {
+        val currentArtistAlbums = remember(effectiveArtistKey, tracks, albums, activeTrackForPlayer) {
+            if (effectiveArtistKey.isBlank()) {
                 emptyList()
             } else {
-                val mainName = extractMainArtist(currentTrackArtist).ifBlank { currentTrackArtist }
-                (albums.filter { it.matchesArtist(mainName) }.map { it.title } +
-                    tracks.filter { it.matchesArtist(mainName) }.map { it.album })
+                (albums.filter { it.matchesArtist(effectiveArtistKey) }.map { it.title } +
+                    tracks.filter { it.matchesArtist(effectiveArtistKey) }.map { it.album })
                     .filter { it.isNotBlank() }
                     .ifEmpty { listOfNotNull(activeTrackForPlayer.album.takeIf { it.isNotBlank() }) }
                     .distinct()
+            }
+        }
+        val openCurrentTrackAlbum: () -> Boolean = {
+            val track = currentTrack ?: activeTrackForPlayer
+            val matchingAlbum = albums.findAlbumForTrack(track)
+                ?: if (track.album.isNotBlank()) {
+                    val albumTracks = tracks.filter {
+                        it.albumId == track.albumId || it.album.equals(track.album, ignoreCase = true)
+                    }.ifEmpty { listOf(track) }
+                    Album(
+                        id = track.albumId,
+                        title = track.album,
+                        artist = track.artist,
+                        albumArtUri = track.albumArtUri,
+                        tracks = albumTracks
+                    )
+                } else null
+
+            if (matchingAlbum != null) {
+                onNavigateToAlbum(matchingAlbum)
+                onDismissFullScreenPlayer()
+                true
+            } else {
+                false
             }
         }
         FullScreenPlayerSheet(
@@ -205,8 +235,11 @@ fun MainModalsHost(
                         onDismissFullScreenPlayer()
                     }
                     is PlaybackContext.Library -> {
-                        onNavigateToLibrary()
-                        onDismissFullScreenPlayer()
+                        val hasVisibleAlbumTitle = (currentTrack ?: activeTrackForPlayer).album.isNotBlank()
+                        if (!hasVisibleAlbumTitle || !openCurrentTrackAlbum()) {
+                            onNavigateToLibrary()
+                            onDismissFullScreenPlayer()
+                        }
                     }
                 }
             },
@@ -215,29 +248,7 @@ fun MainModalsHost(
                 onDismissFullScreenPlayer()
             },
             onOpenSleepTimer = onOpenSleepTimer,
-            onAlbumClick = {
-                val track = currentTrack
-                if (track != null) {
-                    val matchingAlbum = albums.findAlbumForTrack(track)
-                        ?: if (track.album.isNotBlank()) {
-                            val albumTracks = tracks.filter {
-                                it.albumId == track.albumId || it.album.equals(track.album, ignoreCase = true)
-                            }.ifEmpty { listOf(track) }
-                            Album(
-                                id = track.albumId,
-                                title = track.album,
-                                artist = track.artist,
-                                albumArtUri = track.albumArtUri,
-                                tracks = albumTracks
-                            )
-                        } else null
-
-                    if (matchingAlbum != null) {
-                        onNavigateToAlbum(matchingAlbum)
-                        onDismissFullScreenPlayer()
-                    }
-                }
-            },
+            onAlbumClick = { openCurrentTrackAlbum() },
             artistInfoRepository = viewModel.artistInfoRepository,
             referenceTrackTitles = currentArtistTracks,
             referenceAlbumTitles = currentArtistAlbums,
@@ -367,8 +378,8 @@ fun MainModalsHost(
         onSelectCandidate = { track, candidate, options ->
             viewModel.selectAlternativeCandidate(track, candidate, options)
         },
-        onCustomSearch = { track, title, artist ->
-            viewModel.searchCustomTrackEnrichment(track, title, artist)
+        onCustomSearch = { track, title, artist, options ->
+            viewModel.searchCustomTrackEnrichment(track, title, artist, options)
         },
         onToggleAlbumSeparationMode = { viewModel.toggleAlbumEnrichmentMode(it) },
         onEditTrackFromAlbum = { track, albumSnapshot ->
@@ -378,19 +389,6 @@ fun MainModalsHost(
             viewModel.confirmTrackEditInAlbum(track, editedMetadata, trackOptions)
         },
         onReturnToAlbumFromTrack = { viewModel.returnToAlbumFromTrackEditor() },
-        onRetry = {
-            when (val s = enricherState) {
-                is com.example.musicplayer.ui.tagger.EnricherUiState.ReviewTrack -> viewModel.startTrackEnrichment(s.track)
-                is com.example.musicplayer.ui.tagger.EnricherUiState.ReviewAlbum -> viewModel.startAlbumEnrichment(s.album)
-                is com.example.musicplayer.ui.tagger.EnricherUiState.Error -> {
-                    if (s.parentAlbumState != null) {
-                        viewModel.returnToAlbumFromTrackEditor()
-                    } else {
-                        viewModel.closeEnricher()
-                    }
-                }
-                else -> viewModel.closeEnricher()
-            }
-        }
+        onRetry = { viewModel.retryEnricher() }
     )
 }

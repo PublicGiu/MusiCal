@@ -44,8 +44,10 @@ class ArtistInfoRepository(
     private val artistUpdates = MutableSharedFlow<String>(extraBufferCapacity = 16)
 
     companion object {
-        const val CURRENT_DISAMBIGUATION_VERSION = 3
+        const val CURRENT_DISAMBIGUATION_VERSION = 4
         private const val LANGUAGE_CHANGE_EVENT = "*"
+        private const val MISSING_BIO_RETRY_TTL_MS = 6 * 60 * 60 * 1000L
+        private val WIKI_USER_AGENT = "MusiCal/${com.example.musicplayer.BuildConfig.VERSION_NAME} (music player app; Android 16)"
     }
 
     @Volatile
@@ -94,12 +96,22 @@ class ArtistInfoRepository(
         artistUpdates.tryEmit(LANGUAGE_CHANGE_EVENT)
     }
 
+    private fun isIgnoredPlaceholderArtist(artistName: String): Boolean {
+        val trimmed = artistName.trim()
+        return trimmed.isBlank() ||
+            QuerySanitizer.isArtistUnknownOrDirty(trimmed) ||
+            isVariousArtists(trimmed)
+    }
+
     private fun cleanArtistName(artistName: String): String {
-        return if (isCollabArtist(artistName)) {
-            artistName.trim()
+        val raw = artistName.trim()
+        if (isIgnoredPlaceholderArtist(raw)) return ""
+        val cleaned = if (isCollabArtist(raw)) {
+            raw
         } else {
-            extractMainArtist(artistName).ifBlank { artistName }.trim()
+            extractMainArtist(raw).ifBlank { raw }.trim()
         }
+        return if (isIgnoredPlaceholderArtist(cleaned)) "" else cleaned
     }
 
     /**
@@ -133,7 +145,13 @@ class ArtistInfoRepository(
         ensureCacheLoaded()
         val clean = cleanArtistName(artistName)
         if (clean.isBlank()) return null
-        return memoryCache[clean.lowercase()]
+        return memoryCache[clean.lowercase(Locale.ROOT)]
+    }
+
+    private fun shouldRetryMissingBiography(cached: ArtistInfo?): Boolean {
+        if (cached == null || cached.isCustomBio || cached.biography != null) return false
+        val ageMs = System.currentTimeMillis() - cached.lastUpdated
+        return ageMs >= MISSING_BIO_RETRY_TTL_MS
     }
 
     /**
@@ -173,7 +191,9 @@ class ArtistInfoRepository(
         val needsDisambiguationUpgrade = cached != null &&
             cached.disambiguationVersion < CURRENT_DISAMBIGUATION_VERSION &&
             (!cached.isCustomBio || (hasRefs && !cached.isCustomPhoto))
-        val needsBioRefresh = cached == null || isBogusBio || isTruncatedBio || isWrongLanguageBio || needsDisambiguationUpgrade
+        val needsMissingBioRetry = shouldRetryMissingBiography(cached)
+        val needsBioRefresh = cached == null || isBogusBio || isTruncatedBio || isWrongLanguageBio ||
+            needsDisambiguationUpgrade || needsMissingBioRetry
         val needsPhotoRefresh = cached == null || (!cached.isCustomPhoto && cached.photoUrl == null)
 
         if (cached != null) {
@@ -269,7 +289,9 @@ class ArtistInfoRepository(
         val needsDisambiguationUpgrade = cached != null &&
             cached.disambiguationVersion < CURRENT_DISAMBIGUATION_VERSION &&
             (!cached.isCustomBio || (hasRefs && !cached.isCustomPhoto))
-        val needsBioRefresh = cached == null || isBogusBio || isTruncatedBio || isWrongLanguageBio || needsDisambiguationUpgrade
+        val needsMissingBioRetry = shouldRetryMissingBiography(cached)
+        val needsBioRefresh = cached == null || isBogusBio || isTruncatedBio || isWrongLanguageBio ||
+            needsDisambiguationUpgrade || needsMissingBioRetry
         val needsPhotoRefresh = cached == null || (!cached.isCustomPhoto && cached.photoUrl == null)
 
         if (cached != null && !forceRefresh && !needsBioRefresh && !needsPhotoRefresh) {
@@ -297,6 +319,7 @@ class ArtistInfoRepository(
     suspend fun setCustomArtistPhoto(artistName: String, uri: Uri): ArtistInfo = withContext(Dispatchers.IO) {
         ensureCacheLoaded()
         val clean = cleanArtistName(artistName)
+        if (clean.isBlank()) return@withContext ArtistInfo(name = artistName)
         val key = clean.lowercase(Locale.ROOT)
         val customDir = File(context.filesDir, "custom_artists").apply { if (!exists()) mkdirs() }
         val prefix = "${key.hashCode()}_photo"
@@ -315,18 +338,19 @@ class ArtistInfoRepository(
             runCatching { customFile.delete() }
         }
 
-        val existing = memoryCache[key] ?: ArtistInfo(name = clean)
         if (!copiedOk) {
-            return@withContext existing
+            return@withContext memoryCache[key] ?: ArtistInfo(name = clean)
         }
 
         deletePreviousCustomPhotos(customDir, prefix, customFile.name)
-        val updated = existing.copy(
-            photoUrl = customFile.toURI().toString(),
-            isCustomPhoto = true,
-            lastUpdated = System.currentTimeMillis()
-        )
-        memoryCache[key] = updated
+        val newPhotoUrl = customFile.toURI().toString()
+        val updated = memoryCache.compute(key) { _, current ->
+            (current ?: ArtistInfo(name = clean)).copy(
+                photoUrl = newPhotoUrl,
+                isCustomPhoto = true,
+                lastUpdated = System.currentTimeMillis()
+            )
+        }!!
         saveCacheToDisk()
         artistUpdates.emit(key)
         updated
@@ -338,6 +362,7 @@ class ArtistInfoRepository(
     suspend fun setCustomArtistAlbumCover(artistName: String, albumArtUri: Uri): ArtistInfo = withContext(Dispatchers.IO) {
         ensureCacheLoaded()
         val clean = cleanArtistName(artistName)
+        if (clean.isBlank()) return@withContext ArtistInfo(name = artistName)
         val key = clean.lowercase(Locale.ROOT)
         val customDir = File(context.filesDir, "custom_artists").apply { if (!exists()) mkdirs() }
         val prefix = "${key.hashCode()}_photo"
@@ -354,19 +379,19 @@ class ArtistInfoRepository(
             runCatching { customFile.delete() }
         }
 
-        val existing = memoryCache[key] ?: ArtistInfo(name = clean)
         val photoPath = if (customFile.exists() && customFile.length() > 0L) {
             deletePreviousCustomPhotos(customDir, prefix, customFile.name)
             customFile.toURI().toString()
         } else {
             albumArtUri.toString()
         }
-        val updated = existing.copy(
-            photoUrl = photoPath,
-            isCustomPhoto = true,
-            lastUpdated = System.currentTimeMillis()
-        )
-        memoryCache[key] = updated
+        val updated = memoryCache.compute(key) { _, current ->
+            (current ?: ArtistInfo(name = clean)).copy(
+                photoUrl = photoPath,
+                isCustomPhoto = true,
+                lastUpdated = System.currentTimeMillis()
+            )
+        }!!
         saveCacheToDisk()
         artistUpdates.emit(key)
         updated
@@ -383,25 +408,27 @@ class ArtistInfoRepository(
     ): ArtistInfo = withContext(Dispatchers.IO) {
         ensureCacheLoaded()
         val clean = cleanArtistName(artistName)
+        if (clean.isBlank()) return@withContext ArtistInfo(name = artistName)
+        val key = clean.lowercase(Locale.ROOT)
         val customDir = File(context.filesDir, "custom_artists")
-        val customFile = File(customDir, "${clean.lowercase().hashCode()}_photo.jpg")
-        if (customFile.exists()) {
-            customFile.delete()
+        val prefix = "${key.hashCode()}_photo"
+        if (customDir.exists()) {
+            deletePreviousCustomPhotos(customDir, prefix, keepFileName = "")
         }
-        val existing = memoryCache[clean.lowercase()] ?: ArtistInfo(name = clean)
-        val updated = existing.copy(
-            photoUrl = null,
-            isCustomPhoto = false,
-            lastUpdated = System.currentTimeMillis()
-        )
-        memoryCache[clean.lowercase()] = updated
+        memoryCache.compute(key) { _, current ->
+            (current ?: ArtistInfo(name = clean)).copy(
+                photoUrl = null,
+                isCustomPhoto = false,
+                lastUpdated = System.currentTimeMillis()
+            )
+        }
         saveCacheToDisk()
 
         val refreshed = fetchArtistInfoRemote(clean, referenceTrackTitles, referenceAlbumTitles)
-        memoryCache[clean.lowercase()] = refreshed
+        val merged = mergeFetchedIntoCache(key, refreshed)
         saveCacheToDisk()
-        artistUpdates.emit(clean.lowercase())
-        refreshed
+        artistUpdates.emit(key)
+        merged
     }
 
     /**
@@ -410,17 +437,19 @@ class ArtistInfoRepository(
     suspend fun setCustomArtistBio(artistName: String, customBio: String?): ArtistInfo = withContext(Dispatchers.IO) {
         ensureCacheLoaded()
         val clean = cleanArtistName(artistName)
-        val existing = memoryCache[clean.lowercase()] ?: ArtistInfo(name = clean)
+        if (clean.isBlank()) return@withContext ArtistInfo(name = artistName)
+        val key = clean.lowercase(Locale.ROOT)
         val cleanText = customBio?.trim()?.ifBlank { null }
-        val updated = existing.copy(
-            biography = cleanText,
-            source = if (cleanText != null) "Personalizzata" else null,
-            isCustomBio = true,
-            lastUpdated = System.currentTimeMillis()
-        )
-        memoryCache[clean.lowercase()] = updated
+        val updated = memoryCache.compute(key) { _, current ->
+            (current ?: ArtistInfo(name = clean)).copy(
+                biography = cleanText,
+                source = if (cleanText != null) "Personalizzata" else null,
+                isCustomBio = true,
+                lastUpdated = System.currentTimeMillis()
+            )
+        }!!
         saveCacheToDisk()
-        artistUpdates.emit(clean.lowercase())
+        artistUpdates.emit(key)
         updated
     }
 
@@ -434,21 +463,25 @@ class ArtistInfoRepository(
     ): ArtistInfo = withContext(Dispatchers.IO) {
         ensureCacheLoaded()
         val clean = cleanArtistName(artistName)
-        val existing = memoryCache[clean.lowercase()] ?: ArtistInfo(name = clean)
-        val updated = existing.copy(
-            biography = null,
-            isCustomBio = false,
-            source = null,
-            lastUpdated = System.currentTimeMillis()
-        )
-        memoryCache[clean.lowercase()] = updated
+        if (clean.isBlank()) return@withContext ArtistInfo(name = artistName)
+        val key = clean.lowercase(Locale.ROOT)
+        memoryCache.compute(key) { _, current ->
+            (current ?: ArtistInfo(name = clean)).copy(
+                biography = null,
+                isCustomBio = false,
+                source = null,
+                biographyLang = null,
+                biographyRequestedLang = null,
+                lastUpdated = System.currentTimeMillis()
+            )
+        }
         saveCacheToDisk()
 
         val refreshed = fetchArtistInfoRemote(clean, referenceTrackTitles, referenceAlbumTitles)
-        memoryCache[clean.lowercase()] = refreshed
+        val merged = mergeFetchedIntoCache(key, refreshed)
         saveCacheToDisk()
-        artistUpdates.emit(clean.lowercase())
-        refreshed
+        artistUpdates.emit(key)
+        merged
     }
 
     /**
@@ -460,81 +493,53 @@ class ArtistInfoRepository(
         val cleanQuery = query.trim()
         if (cleanQuery.isBlank()) return@withContext null
         val clean = cleanArtistName(artistName)
+        if (clean.isBlank()) return@withContext null
 
         var wikiResponse: JSONObject? = null
-        var matchedLang: String? = null
         val preferredLang = getPreferredLanguageCode()
-        val orderedLangs = if (preferredLang == "en") listOf("en", "it") else listOf("it", "en")
+        val domain = if (preferredLang == "it") "it.wikipedia.org" else "en.wikipedia.org"
 
         // 1. Prova prima con il titolo esatto della query nella lingua preferita
         val wikiTitle = cleanQuery.replace(' ', '_')
         val encodedWiki = URLEncoder.encode(wikiTitle, "UTF-8")
-        for (lang in orderedLangs) {
-            val domain = if (lang == "it") "it.wikipedia.org" else "en.wikipedia.org"
-            val candidateResp = executeGet("https://$domain/api/rest_v1/page/summary/$encodedWiki")
-            if (candidateResp != null && isReliableMusicWikipediaPage(candidateResp, cleanQuery, lang)) {
-                wikiResponse = candidateResp
-                matchedLang = lang
-                break
-            }
+        val candidateResp = executeGet("https://$domain/api/rest_v1/page/summary/$encodedWiki")
+        if (candidateResp != null && isReliableMusicWikipediaPage(candidateResp, cleanQuery, preferredLang)) {
+            wikiResponse = candidateResp
         }
 
-        // 2. Se non trova la pagina diretta o non era affidabile, usa OpenSearch partendo dalla lingua preferita
+        // 2. Se non trova la pagina diretta o non era affidabile, usa OpenSearch nella lingua preferita
         if (wikiResponse == null) {
-            for (lang in orderedLangs) {
-                val domain = if (lang == "it") "it.wikipedia.org" else "en.wikipedia.org"
-                try {
-                    val openSearchUrl = "https://$domain/w/api.php?action=opensearch&search=${URLEncoder.encode(cleanQuery, "UTF-8")}&limit=6&namespace=0&format=json"
-                    val searchReq = Request.Builder()
-                        .url(openSearchUrl)
-                        .header("User-Agent", "MusiCal/0.2.1 (music player app; Android 16)")
-                        .build()
-                    client.newCall(searchReq).execute().use { resp ->
-                        if (resp.isSuccessful) {
-                            val body = resp.body?.string().orEmpty()
-                            if (body.isNotBlank()) {
-                                val jsonArray = org.json.JSONArray(body)
-                                if (jsonArray.length() >= 2) {
-                                    val titlesArray = jsonArray.optJSONArray(1)
-                                    if (titlesArray != null) {
-                                        for (i in 0 until titlesArray.length()) {
-                                            val candTitle = titlesArray.optString(i)
-                                            if (candTitle.isNotBlank()) {
-                                                val candEncoded = URLEncoder.encode(candTitle.replace(' ', '_'), "UTF-8")
-                                                val candResp = executeGet("https://$domain/api/rest_v1/page/summary/$candEncoded")
-                                                if (candResp != null && isReliableMusicWikipediaPage(candResp, cleanQuery, lang)) {
-                                                    wikiResponse = candResp
-                                                    matchedLang = lang
-                                                    break
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } catch (_: Exception) {}
-                if (wikiResponse != null) break
+            for (candTitle in fetchOpenSearchTitles(domain, cleanQuery)) {
+                val candEncoded = URLEncoder.encode(candTitle.replace(' ', '_'), "UTF-8")
+                val candResp = executeGet("https://$domain/api/rest_v1/page/summary/$candEncoded")
+                if (candResp != null && isReliableMusicWikipediaPage(candResp, cleanQuery, preferredLang)) {
+                    wikiResponse = candResp
+                    break
+                }
             }
         }
 
         val extract = wikiResponse?.optString("extract")?.trim()
         if (!extract.isNullOrBlank()) {
-            val cleanedExtract = limitBiographyLength(extract)
+            val cleanedExtract = limitBiographyLength(cleanWikipediaPlainText(extract))
             if (cleanedExtract.isBlank()) return@withContext null
-            val existing = memoryCache[clean.lowercase(Locale.ROOT)] ?: ArtistInfo(name = clean)
-            val updated = existing.copy(
-                biography = cleanedExtract,
-                source = "Wikipedia",
-                isCustomBio = true,
-                lastUpdated = System.currentTimeMillis(),
-                biographyLang = detectBiographyLanguage(cleanedExtract) ?: matchedLang,
-                biographyRequestedLang = preferredLang
-            )
-            memoryCache[clean.lowercase(Locale.ROOT)] = updated
+            val detectedLang = detectBiographyLanguage(cleanedExtract)
+            if (detectedLang != null && !detectedLang.equals(preferredLang, ignoreCase = true)) {
+                return@withContext null
+            }
+            val key = clean.lowercase(Locale.ROOT)
+            val updated = memoryCache.compute(key) { _, current ->
+                (current ?: ArtistInfo(name = clean)).copy(
+                    biography = cleanedExtract,
+                    source = "Wikipedia",
+                    isCustomBio = true,
+                    lastUpdated = System.currentTimeMillis(),
+                    biographyLang = detectedLang ?: preferredLang,
+                    biographyRequestedLang = preferredLang
+                )
+            }!!
             saveCacheToDisk()
-            artistUpdates.emit(clean.lowercase(Locale.ROOT))
+            artistUpdates.emit(key)
             updated
         } else {
             null
@@ -770,7 +775,8 @@ class ArtistInfoRepository(
         title: String,
         lang: String = "it",
         trackRefs: List<String> = emptyList(),
-        albumRefs: List<String> = emptyList()
+        albumRefs: List<String> = emptyList(),
+        onHttpSuccess: (() -> Unit)? = null
     ): VerifiedBioCandidate? {
         val domain = if (lang.equals("it", ignoreCase = true)) "it.wikipedia.org" else "en.wikipedia.org"
         val cleanTitle = title.trim()
@@ -811,23 +817,62 @@ class ArtistInfoRepository(
             .filterNot { hasMusicWorkTitleSuffix(it) }
             .forEach { candidateTitles.add(it) }
 
-        // Valutazione batch via MediaWiki Query API (1 singola chiamata HTTP per tutti i candidati principali)
+        // Valutazione batch via MediaWiki Query API (exintro=1&exlimit=max per ottenere gli incipit
+        // completi di tutte le pagine esistenti senza troncamenti né limite exlimit=1)
         val evaluated = mutableListOf<VerifiedBioCandidate>()
         val batchTitles = candidateTitles.take(15)
-        val batchPages = fetchWikipediaBatchPages(domain, batchTitles)
+        val batchPages = fetchWikipediaBatchPages(domain, batchTitles, onHttpSuccess)
 
         if (batchPages.isNotEmpty()) {
-            for (page in batchPages) {
-                evaluateWikipediaPage(
+            val cleanArtistKey = normalizeArtistComparisonKey(cleanTitle)
+            val reliablePages = batchPages
+                .filter { page ->
+                    isReliableMusicWikipediaPage(page.validationJson, cleanTitle, lang, fullArticleText = page.fullExtract)
+                }
+                .sortedByDescending { page ->
+                    val baseTitle = page.pageTitle.replace(Regex("""\s*\(.*?\)\s*"""), "").trim()
+                    val exact = baseTitle.equals(cleanTitle, ignoreCase = true)
+                    val normalizedMatch = cleanArtistKey.isNotBlank() &&
+                        normalizeArtistComparisonKey(baseTitle) == cleanArtistKey
+                    val introMentions = if (hasRefs) countCatalogMentionsInText(page.fullExtract, trackRefs, albumRefs).total else 0
+                    (if (introMentions > 0) 100 else 0) + (if (exact) 50 else if (normalizedMatch) 30 else 0)
+                }
+
+            var fullArticleFetches = 0
+            for (page in reliablePages) {
+                val introMentions = if (hasRefs) countCatalogMentionsInText(page.fullExtract, trackRefs, albumRefs).total else 0
+                val needsFullArticle = (hasRefs && introMentions == 0) || page.introBio.length < 450
+
+                var effectiveFullText = page.fullExtract
+                var effectiveDisplayBio = page.introBio
+                if (needsFullArticle && fullArticleFetches < 3) {
+                    fullArticleFetches++
+                    val fullArticle = fetchWikipediaFullArticle(domain, page.pageTitle, onHttpSuccess)
+                    if (!fullArticle.isNullOrBlank()) {
+                        effectiveFullText = fullArticle
+                        effectiveDisplayBio = extractWikipediaIntroText(fullArticle).ifBlank { page.introBio }
+                    }
+                }
+
+                val cand = evaluateWikipediaPage(
                     pageJson = page.validationJson,
-                    fullText = page.fullExtract,
-                    displayBio = page.introBio,
+                    fullText = effectiveFullText,
+                    displayBio = effectiveDisplayBio,
                     photoUrl = page.photoUrl,
                     cleanTitle = cleanTitle,
                     lang = lang,
                     trackRefs = trackRefs,
                     albumRefs = albumRefs
-                )?.let { evaluated.add(it) }
+                )
+                if (cand != null) {
+                    evaluated.add(cand)
+                    val baseTitle = page.pageTitle.replace(Regex("""\s*\(.*?\)\s*"""), "").trim()
+                    val isSameArtistTitle = baseTitle.equals(cleanTitle, ignoreCase = true) ||
+                        (cleanArtistKey.isNotBlank() && normalizeArtistComparisonKey(baseTitle) == cleanArtistKey)
+                    if ((cand.catalogMatches > 0 || !hasRefs) && isSameArtistTitle) {
+                        break
+                    }
+                }
             }
         }
 
@@ -836,18 +881,35 @@ class ArtistInfoRepository(
             val restCandidates = linkedSetOf<String>().apply {
                 add(cleanTitle)
                 suffixes.forEach { add("$cleanTitle $it") }
-                addAll(fetchOpenSearchTitles(domain, cleanTitle))
+                addAll(fetchOpenSearchTitles(domain, cleanTitle, onHttpSuccess))
             }
+            var restFullFetches = 0
             for (candTitle in restCandidates.take(8)) {
                 val encoded = URLEncoder.encode(candTitle.replace(' ', '_'), "UTF-8")
-                val resp = executeGet("https://$domain/api/rest_v1/page/summary/$encoded") ?: continue
-                val extract = resp.optString("extract").trim()
+                val resp = executeGet("https://$domain/api/rest_v1/page/summary/$encoded", onHttpSuccess) ?: continue
+                val extract = cleanWikipediaPlainText(resp.optString("extract").trim())
+                if (!isReliableMusicWikipediaPage(resp, cleanTitle, lang, fullArticleText = extract)) {
+                    continue
+                }
                 val originalImg = resp.optJSONObject("originalimage")?.optString("source")?.takeIf { it.isNotBlank() }
                 val thumbImg = resp.optJSONObject("thumbnail")?.optString("source")?.takeIf { it.isNotBlank() }
+
+                var effectiveFullText = extract
+                var effectiveDisplayBio = extract
+                if (hasRefs && countCatalogMentionsInText(extract, trackRefs, albumRefs).total == 0 && restFullFetches < 2) {
+                    restFullFetches++
+                    val resolvedPageTitle = resp.optString("title", candTitle).ifBlank { candTitle }
+                    val fullArticle = fetchWikipediaFullArticle(domain, resolvedPageTitle, onHttpSuccess)
+                    if (!fullArticle.isNullOrBlank()) {
+                        effectiveFullText = fullArticle
+                        effectiveDisplayBio = extractWikipediaIntroText(fullArticle).ifBlank { extract }
+                    }
+                }
+
                 val cand = evaluateWikipediaPage(
                     pageJson = resp,
-                    fullText = extract,
-                    displayBio = extract,
+                    fullText = effectiveFullText,
+                    displayBio = effectiveDisplayBio,
                     photoUrl = originalImg ?: thumbImg,
                     cleanTitle = cleanTitle,
                     lang = lang,
@@ -873,6 +935,7 @@ class ArtistInfoRepository(
     }
 
     private data class WikiBatchPage(
+        val pageTitle: String,
         val validationJson: JSONObject,
         val fullExtract: String,
         val introBio: String,
@@ -896,15 +959,20 @@ class ArtistInfoRepository(
         }
     }
 
-    private fun fetchOpenSearchTitles(domain: String, query: String): List<String> {
+    private fun fetchOpenSearchTitles(
+        domain: String,
+        query: String,
+        onHttpSuccess: (() -> Unit)? = null
+    ): List<String> {
         return try {
             val openSearchUrl = "https://$domain/w/api.php?action=opensearch&search=${URLEncoder.encode(query, "UTF-8")}&limit=6&namespace=0&format=json"
             val searchReq = Request.Builder()
                 .url(openSearchUrl)
-                .header("User-Agent", "MusiCal/0.2.5 (music player app; Android 16)")
+                .header("User-Agent", WIKI_USER_AGENT)
                 .build()
             client.newCall(searchReq).execute().use { resp ->
                 if (!resp.isSuccessful) return emptyList()
+                onHttpSuccess?.invoke()
                 val body = resp.body?.string().orEmpty()
                 if (body.isBlank()) return emptyList()
                 val jsonArray = JSONArray(body)
@@ -922,14 +990,18 @@ class ArtistInfoRepository(
         }
     }
 
-    private fun fetchWikipediaBatchPages(domain: String, titles: List<String>): List<WikiBatchPage> {
+    private fun fetchWikipediaBatchPages(
+        domain: String,
+        titles: List<String>,
+        onHttpSuccess: (() -> Unit)? = null
+    ): List<WikiBatchPage> {
         if (titles.isEmpty()) return emptyList()
         return try {
             val joined = titles.joinToString("|") { it.replace(' ', '_') }
             val url = "https://$domain/w/api.php?action=query&prop=extracts|pageimages|description|pageprops" +
-                "&exchars=6000&explaintext=1&piprop=original|thumbnail&pithumbsize=1000&redirects=1" +
+                "&exintro=1&exlimit=max&explaintext=1&piprop=original|thumbnail&pithumbsize=1000&redirects=1" +
                 "&titles=${URLEncoder.encode(joined, "UTF-8")}&format=json"
-            val json = executeGet(url) ?: return emptyList()
+            val json = executeGet(url, onHttpSuccess) ?: return emptyList()
             val pagesObj = json.optJSONObject("query")?.optJSONObject("pages") ?: return emptyList()
             val result = mutableListOf<WikiBatchPage>()
             val keys = pagesObj.keys()
@@ -958,6 +1030,7 @@ class ArtistInfoRepository(
 
                 result.add(
                     WikiBatchPage(
+                        pageTitle = pageTitle,
                         validationJson = validationJson,
                         fullExtract = fullExtract,
                         introBio = introBio.ifBlank { fullExtract },
@@ -968,6 +1041,44 @@ class ArtistInfoRepository(
             result
         } catch (_: Exception) {
             emptyList()
+        }
+    }
+
+    /**
+     * Recupera il testo completo (intro + biografia + discografia) di una singola pagina Wikipedia
+     * senza `exchars`, evitando sia il limite `exlimit=1` sui batch sia il troncamento a 1200 caratteri.
+     */
+    private fun fetchWikipediaFullArticle(
+        domain: String,
+        pageTitle: String,
+        onHttpSuccess: (() -> Unit)? = null
+    ): String? {
+        if (pageTitle.isBlank()) return null
+        return try {
+            val encoded = URLEncoder.encode(pageTitle.replace(' ', '_'), "UTF-8")
+            val url = "https://$domain/w/api.php?action=query&prop=extracts&explaintext=1&redirects=1" +
+                "&titles=$encoded&format=json"
+            val json = executeGet(url, onHttpSuccess) ?: return null
+            val pagesObj = json.optJSONObject("query")?.optJSONObject("pages") ?: return null
+            var fallbackExtract: String? = null
+            val keys = pagesObj.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val p = pagesObj.optJSONObject(key) ?: continue
+                if (p.has("missing")) continue
+                val extract = p.optString("extract", "").trim()
+                if (extract.isBlank()) continue
+                val returnedTitle = p.optString("title", "").trim()
+                if (returnedTitle.equals(pageTitle, ignoreCase = true)) {
+                    return extract
+                }
+                if (fallbackExtract == null) {
+                    fallbackExtract = extract
+                }
+            }
+            fallbackExtract
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -985,18 +1096,20 @@ class ArtistInfoRepository(
             return null
         }
 
-        val cleanBioText = displayBio.trim()
+        val cleanBioText = cleanWikipediaPlainText(displayBio)
         if (cleanBioText.isBlank()) return null
 
         val rawTitle = pageJson.optString("title", "").trim()
         val baseTitle = rawTitle.replace(Regex("""\s*\(.*?\)\s*"""), "").trim()
-        val cleanArtistNorm = cleanTitle.lowercase()
-        val baseTitleNorm = baseTitle.lowercase()
-        val exactTitleMatch = baseTitle.equals(cleanTitle, ignoreCase = true)
+        val cleanArtistKey = normalizeArtistComparisonKey(cleanTitle)
+        val baseTitleKey = normalizeArtistComparisonKey(baseTitle)
+        val exactTitleMatch = baseTitle.equals(cleanTitle, ignoreCase = true) ||
+            (cleanArtistKey.isNotBlank() && baseTitleKey == cleanArtistKey)
         val artistTitleCompatible = exactTitleMatch ||
-            baseTitleNorm.replace("'", "").replace("-", " ") == cleanArtistNorm.replace("'", "").replace("-", " ") ||
-            baseTitleNorm.startsWith("$cleanArtistNorm ") ||
-            cleanArtistNorm.startsWith("$baseTitleNorm ")
+            (cleanArtistKey.isNotBlank() && baseTitleKey.isNotBlank() && (
+                baseTitleKey.startsWith("$cleanArtistKey ") ||
+                    cleanArtistKey.startsWith("$baseTitleKey ")
+                ))
 
         // Se il titolo della pagina coincide con un brano o album dell'artista (e non con l'artista stesso),
         // si tratta della voce di una canzone o di un disco, non della biografia del cantante.
@@ -1045,13 +1158,14 @@ class ArtistInfoRepository(
         artistName: String,
         lang: String,
         trackRefs: List<String>,
-        albumRefs: List<String>
+        albumRefs: List<String>,
+        onHttpSuccess: (() -> Unit)? = null
     ): LastFmFetchResult {
         if (LastFmConfig.API_KEY.isBlank()) return LastFmFetchResult()
         return try {
             val encodedLastFm = URLEncoder.encode(artistName, "UTF-8")
             val lastFmUrl = "${LastFmConfig.BASE_URL}?method=artist.getinfo&artist=$encodedLastFm&api_key=${LastFmConfig.API_KEY}&format=json&autocorrect=1&lang=$lang"
-            val json = executeGet(lastFmUrl) ?: return LastFmFetchResult()
+            val json = executeGet(lastFmUrl, onHttpSuccess) ?: return LastFmFetchResult()
 
             val artistObj = json.optJSONObject("artist") ?: return LastFmFetchResult()
             val bioObj = artistObj.optJSONObject("bio")
@@ -1077,7 +1191,7 @@ class ArtistInfoRepository(
                         return LastFmFetchResult(candidate = null, rejectedAsHomonym = true)
                     }
                     val limitedBio = limitBiographyLength(selectedText)
-                    if (limitedBio.isBlank()) return LastFmFetchResult()
+                    if (limitedBio.isBlank() || !isReliableMusicText(limitedBio)) return LastFmFetchResult()
                     val actualLang = detectBiographyLanguage(limitedBio)
                     if (actualLang == null || !actualLang.equals(lang, ignoreCase = true)) {
                         // Last.fm restituisce spesso inglese su richieste lang=it (o testo incerto): scarta
@@ -1100,7 +1214,7 @@ class ArtistInfoRepository(
                         return LastFmFetchResult(candidate = null, rejectedAsHomonym = true)
                     }
                     val limitedBio = limitBiographyLength(cleanedBio)
-                    if (limitedBio.isBlank()) return LastFmFetchResult()
+                    if (limitedBio.isBlank() || !isReliableMusicText(limitedBio)) return LastFmFetchResult()
                     val actualLang = detectBiographyLanguage(limitedBio)
                     if (actualLang == null || !actualLang.equals(lang, ignoreCase = true)) {
                         // Lingua reale non corrispondente alla lingua richiesta: scarta (nessun fallback cross-lingua)
@@ -1211,11 +1325,19 @@ class ArtistInfoRepository(
         // 2. Recupero Biografia verificata esclusivamente nella lingua scelta (nessun fallback cross-lingua
         // né accettazione di omonimi non verificati: se non certa al 100%, rimane vuota).
         val preferredLang = getPreferredLanguageCode()
+        var hadBioEndpointResponse = false
+        val markBioEndpointReachable: () -> Unit = { hadBioEndpointResponse = true }
         if (!isCustomBio && biography == null) {
             val candidates = mutableListOf<VerifiedBioCandidate>()
 
             // A. Last.fm nella lingua preferita (verificando la lingua reale del testo restituito)
-            val lastFmPrimary = fetchVerifiedLastFmBio(cleanName, preferredLang, allTrackRefs, allAlbumRefs)
+            val lastFmPrimary = fetchVerifiedLastFmBio(
+                cleanName,
+                preferredLang,
+                allTrackRefs,
+                allAlbumRefs,
+                onHttpSuccess = markBioEndpointReachable
+            )
             lastFmPrimary.candidate
                 ?.takeIf { it.lang.equals(preferredLang, ignoreCase = true) }
                 ?.let { candidates.add(it) }
@@ -1225,7 +1347,13 @@ class ArtistInfoRepository(
             // B. Wikipedia esclusivamente nella lingua preferita (se Last.fm non ha già fornito una bio
             // forte nella lingua richiesta o è stato scartato)
             if (!hasStrongPrimaryLastFm) {
-                fetchWikipediaSummary(cleanName, preferredLang, allTrackRefs, allAlbumRefs)
+                fetchWikipediaSummary(
+                    cleanName,
+                    preferredLang,
+                    allTrackRefs,
+                    allAlbumRefs,
+                    onHttpSuccess = markBioEndpointReachable
+                )
                     ?.takeIf { it.lang.equals(preferredLang, ignoreCase = true) }
                     ?.let { candidates.add(it) }
             }
@@ -1264,6 +1392,11 @@ class ArtistInfoRepository(
         }
 
         val disambigVer = CURRENT_DISAMBIGUATION_VERSION
+        val effectiveRequestedLang = when {
+            isCustomBio -> existing?.biographyRequestedLang
+            biography != null || hadBioEndpointResponse -> preferredLang
+            else -> null // Nessuna risposta di rete (offline/timeout): riprova automaticamente alla prossima apertura online
+        }
         ArtistInfo(
             name = cleanName,
             photoUrl = photoUrl,
@@ -1274,18 +1407,19 @@ class ArtistInfoRepository(
             lastUpdated = System.currentTimeMillis(),
             disambiguationVersion = disambigVer,
             biographyLang = biographyLang,
-            biographyRequestedLang = if (isCustomBio) existing?.biographyRequestedLang else preferredLang
+            biographyRequestedLang = effectiveRequestedLang
         )
     }
 
-    private fun executeGet(url: String): JSONObject? {
+    private fun executeGet(url: String, onHttpSuccess: (() -> Unit)? = null): JSONObject? {
         val request = Request.Builder()
             .url(url)
-            .header("User-Agent", "MusiCal/0.2.5 (music player app; Android 16)")
+            .header("User-Agent", WIKI_USER_AGENT)
             .build()
         return try {
             client.newCall(request).execute().use { response ->
                 if (response.isSuccessful) {
+                    onHttpSuccess?.invoke()
                     val bodyString = response.body?.string().orEmpty()
                     if (bodyString.isNotBlank()) JSONObject(bodyString) else null
                 } else null
@@ -1416,10 +1550,13 @@ private val NON_SENTENCE_END_ABBREVIATIONS = setOf(
 )
 
 private val CLOSING_SENTENCE_CHARS = setOf('"', '\'', '”', '’', '»', ')', ']')
+private val ROMAN_NUMERAL_CONTEXT_REGEX = Regex(
+    """(?i)\b(?:part|pt\.?|parte|act|atto|vol\.?|volume|chapter|cap\.?|capitolo|book|libro|side|lato|fase|phase|episodio|episode)\s*$"""
+)
 
 /**
  * Verifica se il segno di punteggiatura all'indice [punctIndex] rappresenta una reale chiusura di frase
- * e non un'abbreviazione (es. "feat.", "es.", "Dr.", "S.r.l.", "J. Cole") né un'ellissi ("...").
+ * e non un'abbreviazione (es. "feat.", "es.", "Dr.", "S.r.l. nel", "J. Cole") né un'ellissi ("...").
  */
 private fun isRealSentenceEnd(text: String, punctIndex: Int): Boolean {
     if (punctIndex < 0 || punctIndex >= text.length) return false
@@ -1433,7 +1570,7 @@ private fun isRealSentenceEnd(text: String, punctIndex: Int): Boolean {
         ) {
             return false
         }
-        // Esclude decimali / domini / sigle interne (es. "3.5", "Last.fm", "S.r.l.")
+        // Esclude decimali / domini / sigle interne (es. "3.5", "Last.fm", "S.r." dentro "S.r.l.")
         if (punctIndex + 1 < text.length && text[punctIndex + 1].isLetterOrDigit()) {
             return false
         }
@@ -1444,8 +1581,29 @@ private fun isRealSentenceEnd(text: String, punctIndex: Int): Boolean {
         }
         val prevWord = text.substring(start + 1, punctIndex)
         if (prevWord.length == 1) {
-            // Iniziale puntata (es. "J. Cole", "W. A. Mozart", "S.r.l.")
-            return false
+            val isDottedAcronym = start >= 1 && text[start] == '.' && text[start - 1].isLetter()
+            val romanPrecedingText = if (start > 0) text.substring(0, start).trimEnd() else ""
+            val isRomanNumeralSuffix = prevWord.uppercase(Locale.ROOT) in setOf("I", "V", "X") &&
+                ROMAN_NUMERAL_CONTEXT_REGEX.containsMatchIn(romanPrecedingText)
+            if (!isDottedAcronym && !isRomanNumeralSuffix) {
+                // Iniziale puntata isolata (es. "J. Cole", "W. A. Mozart")
+                return false
+            }
+            var afterClose = punctIndex + 1
+            while (afterClose < text.length && text[afterClose] in CLOSING_SENTENCE_CHARS) {
+                afterClose++
+            }
+            if (afterClose >= text.length) return true
+            var wsIdx = afterClose
+            var sawNewline = false
+            while (wsIdx < text.length && text[wsIdx].isWhitespace()) {
+                if (text[wsIdx] == '\n' || text[wsIdx] == '\r') sawNewline = true
+                wsIdx++
+            }
+            if (wsIdx >= text.length || sawNewline) return true
+            if (wsIdx == afterClose) return false
+            // Se seguito da minuscola o cifra (es. "Universal S.r.l. nel 2023"), non è fine frase
+            return text[wsIdx].isUpperCase()
         }
         if (prevWord.lowercase(Locale.ROOT) in NON_SENTENCE_END_ABBREVIATIONS) {
             return false
@@ -1758,17 +1916,24 @@ fun isReliableMusicWikipediaPage(
         return false
     }
 
-    // 5. Verifica corrispondenza con il nome dell'artista
-    val cleanArtist = artistName.trim().lowercase()
-    val baseTitle = rawTitle.replace(Regex("""\s*\(.*?\)\s*"""), "").trim().lowercase()
+    // 5. Verifica corrispondenza con il nome dell'artista (anche deaccentato / con apostrofi tipografici)
+    val cleanArtist = artistName.trim().lowercase(Locale.ROOT)
+    val baseTitle = rawTitle.replace(Regex("""\s*\(.*?\)\s*"""), "").trim().lowercase(Locale.ROOT)
+    val cleanArtistKey = normalizeArtistComparisonKey(artistName)
+    val baseTitleKey = normalizeArtistComparisonKey(baseTitle)
+    val deaccentedCombined = normalizeArtistComparisonKey(combinedLower)
 
     val titleMatches = baseTitle == cleanArtist ||
-        baseTitle.replace("'", "").replace("-", " ") == cleanArtist.replace("'", "").replace("-", " ") ||
-        baseTitle.startsWith("$cleanArtist ") ||
-        cleanArtist.startsWith("$baseTitle ")
+        (cleanArtistKey.isNotBlank() && (
+            baseTitleKey == cleanArtistKey ||
+                baseTitleKey.startsWith("$cleanArtistKey ") ||
+                cleanArtistKey.startsWith("$baseTitleKey ")
+            ))
 
     val extractMentionsArtist = combinedLower.contains(cleanArtist) ||
-        (cleanArtist.contains(" ") && cleanArtist.split(" ").all { it.length > 2 && combinedLower.contains(it) })
+        (cleanArtistKey.isNotBlank() && deaccentedCombined.contains(cleanArtistKey)) ||
+        (cleanArtist.contains(" ") && cleanArtist.split(" ").all { it.length > 2 && combinedLower.contains(it) }) ||
+        (cleanArtistKey.contains(" ") && cleanArtistKey.split(" ").all { it.length > 2 && deaccentedCombined.contains(it) })
 
     return titleMatches || extractMentionsArtist
 }
@@ -1823,21 +1988,13 @@ fun isSongOrAlbumDescriptionText(text: String?, description: String = ""): Boole
 /**
  * Verifica sintetica se una stringa di testo contiene riferimenti a contenuti musicali.
  */
+private val RELIABLE_MUSIC_WORD_REGEX = Regex(
+    """(?i)\b(?:cantante|cantautore|cantautrice|rapper|trapper|gruppo\s+musicale|band|duo|trio|musicista|compositore|compositrice|disc\s+jockey|dj|chitarrista|batterista|bassista|pianista|tastierista|sassofonista|produttore|beatmaker|polistrumentista|paroliere|album|singolo|singoli|discografia|canzone|canzoni|brano|brani|disco|dischi|ep|mixtape|etichetta|casa\s+discografica|genere\s+musicale|classifica\s+fimi|festival\s+di\s+sanremo|tourn[eé]e|concerto|concerti|musica|musicale|musicali|hip[\s-]?hop|rock|pop|jazz|trap|indie|elettronica|esordio|esordito|pubblicato|inciso|featuring|singer|songwriter|musician|musical\s+group|record\s+producer|producer|vocalist|guitarist|drummer|bassist|pianist|discography|studio\s+album|record\s+label|label|billboard|grammy|single|singles|song|songs|track|tracks|tour|debut|released|music)\b"""
+)
+
 fun isReliableMusicText(text: String?): Boolean {
     if (text.isNullOrBlank()) return false
-    val lower = text.lowercase()
-    val musicKeywords = listOf(
-        "cantante", "cantautore", "cantautrice", "rapper", "trapper", "gruppo musicale", "band",
-        "musicista", "compositore", "compositrice", "disc jockey", "dj", "chitarrista", "batterista",
-        "bassista", "pianista", "tastierista", "sassofonista", "produttore discografico", "beatmaker",
-        "album", "singolo", "singoli", "discografia", "canzone", "canzoni", "brano", "brani",
-        "casa discografica", "etichetta discografica", "genere musicale", "classifica fimi",
-        "festival di sanremo", "tournée", "concerto", "concerti", "musica",
-        "singer", "songwriter", "musician", "musical group", "record producer", "guitarist",
-        "drummer", "bassist", "pianist", "discography", "studio album", "record label",
-        "billboard", "grammy", "single", "singles", "song", "songs", "tour", "music"
-    )
-    return musicKeywords.any { lower.contains(it) }
+    return RELIABLE_MUSIC_WORD_REGEX.containsMatchIn(text)
 }
 
 enum class MultiArtistBioStatus {
@@ -1865,6 +2022,20 @@ private val NUMBERED_PAREN_BLOCK_REGEX = Regex("""(?:^|\n|\s)(?=\d{1,2}\)\s+)"""
 private val NUMBERED_DOT_BLOCK_REGEX = Regex("""(?:^|\n)(?=\d{1,2}\.\s+)""")
 private val DIACRITICS_CLEAN_REGEX = Regex("""\p{InCombiningDiacriticalMarks}+""")
 private val MULTI_WS_REGEX = Regex("""\s{2,}""")
+
+private fun normalizeArtistComparisonKey(input: String): String {
+    val lower = input.trim().lowercase(Locale.ROOT)
+        .replace('’', '\'')
+        .replace('‘', '\'')
+        .replace('`', '\'')
+    val deaccented = Normalizer.normalize(lower, Normalizer.Form.NFD)
+        .replace(DIACRITICS_CLEAN_REGEX, "")
+    return deaccented
+        .replace("'", "")
+        .replace("-", " ")
+        .replace(MULTI_WS_REGEX, " ")
+        .trim()
+}
 
 private fun normalizeTextForCatalogMatch(input: String): String {
     val lower = input.lowercase(Locale.ROOT)
@@ -2017,19 +2188,41 @@ fun disambiguateMultiArtistBio(
 }
 
 /**
+ * Ripulisce gli artefatti di testo lasciati dall'estrazione `explaintext=1` di MediaWiki
+ * quando vengono rimossi template fonetici IPA, file audio di pronuncia o note numeriche
+ * (es. `(; Houston, 4 settembre 1981)` -> `(Houston, 4 settembre 1981)`, `()`, `(; )`, `ⓘ`).
+ */
+fun cleanWikipediaPlainText(raw: String): String {
+    if (raw.isBlank()) return ""
+    return raw
+        .replace("ⓘ", "")
+        .replace(Regex("""\[\d+]"""), "")
+        .replace(Regex("""\(\s*(?:ascolta|listen)?\s*[;,:]+\s*""", RegexOption.IGNORE_CASE), "(")
+        .replace(Regex("""\s*\(\s*(?:ascolta|listen)?\s*[;,:\-–—]*\s*\)""", RegexOption.IGNORE_CASE), "")
+        .replace(Regex("""[ \t]+([,.;:!?])"""), "$1")
+        .replace(Regex("""[ \t]{2,}"""), " ")
+        .trim()
+}
+
+/**
  * Estrae la parte biografica iniziale/rilevante da un estratto `explaintext=1` di MediaWiki:
  * - rimuove le sezioni di discografia/note/collegamenti esterni e le intestazioni `== ... ==`
+ * - ripulisce eventuali parentesi corrotte lasciate da template IPA/audio rimossi da MediaWiki
  * - separa il lead (sezione introduttiva) dalle sezioni biografiche successive
- * - gestisce il troncamento di MediaWiki (`exchars=6000` terminante con `...` o frase incompleta)
- *   eliminando sempre frasi mozze e paragrafi introduttivi che terminano con `:`.
+ * - elimina sempre frasi mozze, elenchi puntati non discorsivi e paragrafi che terminano con `:`.
  */
 fun extractWikipediaIntroText(fullExtract: String): String {
-    val lines = fullExtract.lines()
-    val stopHeadings = setOf(
-        "discografia", "discography", "videografia", "videography", "filmografia", "filmography",
-        "tour", "tournée", "note", "notes", "references", "bibliografia", "bibliography",
+    val cleanedInput = cleanWikipediaPlainText(fullExtract)
+    val lines = cleanedInput.lines()
+    val stopHeadingPrefixes = listOf(
+        "discografia", "discography", "selected discography",
+        "videografia", "videography", "filmografia", "filmography",
+        "programmi televisivi", "television", "teatro", "opere", "works",
+        "tour", "tournée", "concerti",
+        "note", "notes", "references", "bibliografia", "bibliography",
         "voci correlate", "see also", "altri progetti", "collegamenti esterni", "external links",
-        "premi e riconoscimenti", "awards and nominations", "formazione", "band members", "membri"
+        "premi", "riconoscimenti", "awards", "onorificenze", "honours", "honors",
+        "formazione", "componenti", "band members", "membri", "members", "personnel"
     )
 
     val leadLines = mutableListOf<String>()
@@ -2040,13 +2233,20 @@ fun extractWikipediaIntroText(fullExtract: String): String {
         val trimmed = line.trim()
         if (trimmed.startsWith("==")) {
             val headingTitle = trimmed.trim('=', ' ').lowercase(Locale.ROOT)
-            if (headingTitle in stopHeadings) {
+            val shouldStop = stopHeadingPrefixes.any { prefix ->
+                headingTitle == prefix || headingTitle.startsWith("$prefix ")
+            }
+            if (shouldStop) {
                 break
             }
             inBody = true
             if (bodyLines.isNotEmpty() && bodyLines.last().isNotBlank()) {
                 bodyLines.add("")
             }
+            continue
+        }
+        // Evita di incorporare righe di elenchi puntati/cronologie discografiche (es. "* 2019 – Persona")
+        if (inBody && (trimmed.startsWith("* ") || trimmed.startsWith("• ") || Regex("""^\d{4}\s*[-–—]\s+.*""").matches(trimmed))) {
             continue
         }
         val target = if (inBody) bodyLines else leadLines

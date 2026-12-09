@@ -129,6 +129,7 @@ import com.example.musicplayer.data.LyricsData
 import com.example.musicplayer.data.PlaybackContext
 import com.example.musicplayer.data.extractMainArtist
 import com.example.musicplayer.data.formatDurationMs
+import com.example.musicplayer.data.isCollabArtist
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -191,7 +192,11 @@ fun FullScreenPlayerSheet(
 
     val currentArtistName = currentTrack?.artist?.trim().orEmpty()
     val displayArtistName = remember(currentArtistName) {
-        extractMainArtist(currentArtistName).ifBlank { currentArtistName }
+        if (isCollabArtist(currentArtistName)) {
+            currentArtistName
+        } else {
+            extractMainArtist(currentArtistName).ifBlank { currentArtistName }
+        }
     }
     val effectiveReferenceTracks = remember(referenceTrackTitles, currentTrack) {
         if (referenceTrackTitles.isNotEmpty()) {

@@ -242,6 +242,7 @@
     <string name="artist_bio_title">Biografia</string>
     <string name="artist_bio_read_more">Tocca per leggere la biografia completa</string>
     <string name="artist_bio_source">Fonte: %s</string>
+    <string name="artist_bio_source_custom">Personalizzata</string>
     <string name="artist_bio_loading">Caricamento informazioni artista…</string>
     <string name="search_artists_found">Artisti (%d)</string>
     <string name="artist_search_subtitle_single">%1$d brano • %2$s</string>

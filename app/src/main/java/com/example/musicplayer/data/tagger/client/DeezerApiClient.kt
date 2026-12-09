@@ -31,6 +31,55 @@ class DeezerApiClient(
     private val baseUrl = "https://api.deezer.com"
     private val userAgent = "MusiCal/${com.example.musicplayer.BuildConfig.VERSION_NAME} (Android; Mobile)"
     private val requestSemaphore = Semaphore(3)
+    private val albumDetailCache = java.util.concurrent.ConcurrentHashMap<Long, DeezerAlbumDetail>()
+
+    /**
+     * Esegue una richiesta GET JSON verso Deezer con limitazione di concorrenza (`requestSemaphore`)
+     * e retry automatico con backoff in caso di HTTP 429 o errore JSON Deezer `code == 4` (Quota limit exceeded).
+     */
+    private suspend fun executeJsonGetWithRetry(url: String): JSONObject? {
+        var lastRateLimitError: DeezerRateLimitException? = null
+        for (attempt in 1..4) {
+            try {
+                return requestSemaphore.withPermit {
+                    val request = Request.Builder()
+                        .url(url)
+                        .header("User-Agent", userAgent)
+                        .get()
+                        .build()
+
+                    client.newCall(request).execute().use { response ->
+                        if (response.code == 429) {
+                            throw DeezerRateLimitException("Deezer HTTP 429")
+                        }
+                        if (!response.isSuccessful) {
+                            throw IOException("Deezer HTTP ${response.code}")
+                        }
+                        val body = response.body?.string().orEmpty()
+                        if (body.isBlank()) return@withPermit null
+
+                        val json = JSONObject(body)
+                        if (json.has("error")) {
+                            val errObj = json.optJSONObject("error")
+                            val errCode = errObj?.optInt("code", 0) ?: 0
+                            val errMsg = errObj?.optString("message", "Deezer error") ?: "Deezer error"
+                            if (errCode == 4 || errMsg.contains("Quota", ignoreCase = true)) {
+                                throw DeezerRateLimitException(errMsg)
+                            }
+                            throw IOException(errMsg)
+                        }
+                        json
+                    }
+                }
+            } catch (rateLimit: DeezerRateLimitException) {
+                lastRateLimitError = rateLimit
+                if (attempt < 4 && rateLimitBaseDelayMs > 0L) {
+                    delay(rateLimitBaseDelayMs * attempt)
+                }
+            }
+        }
+        throw lastRateLimitError ?: IOException("Deezer rate limit exceeded")
+    }
 
     /**
      * Cerca una traccia su Deezer per titolo e artista.
@@ -140,19 +189,12 @@ class DeezerApiClient(
             for (query in queries) {
                 val encoded = URLEncoder.encode(query, "UTF-8")
                 val url = "$baseUrl/search/album?q=$encoded&limit=10"
-                val request = Request.Builder()
-                    .url(url)
-                    .header("User-Agent", userAgent)
-                    .get()
-                    .build()
-
-                client.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) return@use
-                    val body = response.body?.string().orEmpty()
-                    if (body.isBlank()) return@use
-
-                    val json = JSONObject(body)
-                    if (!json.has("data")) return@use
+                val json = try {
+                    executeJsonGetWithRetry(url)
+                } catch (_: Exception) {
+                    null
+                }
+                if (json != null && json.has("data")) {
                     val data = json.getJSONArray("data")
                     for (i in 0 until data.length()) {
                         val item = data.getJSONObject(i)
@@ -196,42 +238,15 @@ class DeezerApiClient(
     private suspend fun executeSearch(query: String): List<DeezerSearchTrack> {
         val encodedQuery = URLEncoder.encode(query, "UTF-8")
         val url = "$baseUrl/search?q=$encodedQuery&limit=15"
-
-        var lastRateLimitError: DeezerRateLimitException? = null
-        for (attempt in 1..4) {
-            try {
-                return requestSemaphore.withPermit {
-                    val request = Request.Builder()
-                        .url(url)
-                        .header("User-Agent", userAgent)
-                        .get()
-                        .build()
-
-                    client.newCall(request).execute().use { response ->
-                        if (response.code == 429) {
-                            throw DeezerRateLimitException("Deezer HTTP 429")
-                        }
-                        if (!response.isSuccessful) {
-                            throw IOException("Deezer HTTP ${response.code}")
-                        }
-                        val body = response.body?.string().orEmpty()
-                        if (body.isBlank()) return@withPermit emptyList()
-
-                        parseSearchResponse(body)
-                    }
-                }
-            } catch (rateLimit: DeezerRateLimitException) {
-                lastRateLimitError = rateLimit
-                if (attempt < 4) {
-                    delay(rateLimitBaseDelayMs * attempt)
-                }
-            }
-        }
-        throw lastRateLimitError ?: IOException("Deezer rate limit exceeded")
+        val json = executeJsonGetWithRetry(url) ?: return emptyList()
+        return parseSearchJson(json)
     }
 
     private fun parseSearchResponse(jsonStr: String): List<DeezerSearchTrack> {
-        val json = JSONObject(jsonStr)
+        return parseSearchJson(JSONObject(jsonStr))
+    }
+
+    private fun parseSearchJson(json: JSONObject): List<DeezerSearchTrack> {
         if (json.has("error")) {
             val errObj = json.optJSONObject("error")
             val errCode = errObj?.optInt("code", 0) ?: 0
@@ -285,89 +300,79 @@ class DeezerApiClient(
      * release_date, record_type, genere, tracce e l'artista dell'album (ALBUM_ARTIST).
      */
     suspend fun getAlbumDetail(albumId: Long): Result<DeezerAlbumDetail> = withContext(Dispatchers.IO) {
+        if (albumId <= 0L) {
+            return@withContext Result.failure(IOException("ID album Deezer non valido"))
+        }
+        albumDetailCache[albumId]?.let { cached ->
+            return@withContext Result.success(cached)
+        }
         try {
             val url = "$baseUrl/album/$albumId"
-            val request = Request.Builder()
-                .url(url)
-                .header("User-Agent", userAgent)
-                .get()
-                .build()
+            val json = executeJsonGetWithRetry(url)
+                ?: return@withContext Result.failure(IOException("Risposta vuota da Deezer album API"))
 
-            client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    return@withContext Result.failure(IOException("Errore Deezer album API HTTP ${response.code}"))
+            val title = json.optString("title", "")
+            val releaseDate = json.optString("release_date")?.takeIf { it.isNotBlank() }
+            val recordType = json.optString("record_type", "album")
+
+            val artistObj = json.optJSONObject("artist")
+            val albumArtist = artistObj?.optString("name", "").orEmpty()
+
+            val coverXl = json.optString("cover_xl")?.takeIf { it.isNotBlank() }
+                ?: json.optString("cover_big")?.takeIf { it.isNotBlank() }
+                ?: json.optString("cover_medium")?.takeIf { it.isNotBlank() }
+
+            var genreName: String? = null
+            val genresObj = json.optJSONObject("genres")
+            if (genresObj != null && genresObj.has("data")) {
+                val genresArr = genresObj.getJSONArray("data")
+                if (genresArr.length() > 0) {
+                    genreName = genresArr.getJSONObject(0).optString("name")?.takeIf { it.isNotBlank() }
                 }
-                val body = response.body?.string().orEmpty()
-                if (body.isBlank()) {
-                    return@withContext Result.failure(IOException("Risposta vuota da Deezer album API"))
-                }
-
-                val json = JSONObject(body)
-                if (json.has("error")) {
-                    val err = json.getJSONObject("error").optString("message", "Errore Deezer")
-                    return@withContext Result.failure(IOException(err))
-                }
-
-                val title = json.optString("title", "")
-                val releaseDate = json.optString("release_date")?.takeIf { it.isNotBlank() }
-                val recordType = json.optString("record_type", "album")
-
-                val artistObj = json.optJSONObject("artist")
-                val albumArtist = artistObj?.optString("name", "").orEmpty()
-
-                val coverXl = json.optString("cover_xl")?.takeIf { it.isNotBlank() }
-                    ?: json.optString("cover_big")?.takeIf { it.isNotBlank() }
-                    ?: json.optString("cover_medium")?.takeIf { it.isNotBlank() }
-
-                var genreName: String? = null
-                val genresObj = json.optJSONObject("genres")
-                if (genresObj != null && genresObj.has("data")) {
-                    val genresArr = genresObj.getJSONArray("data")
-                    if (genresArr.length() > 0) {
-                        genreName = genresArr.getJSONObject(0).optString("name")?.takeIf { it.isNotBlank() }
-                    }
-                }
-
-                val nbTracks = json.optInt("nb_tracks", 0)
-                var trackList = mutableListOf<DeezerAlbumTrackInfo>()
-                val tracksObj = json.optJSONObject("tracks")
-                if (tracksObj != null && tracksObj.has("data")) {
-                    val tracksArr = tracksObj.getJSONArray("data")
-                    for (i in 0 until tracksArr.length()) {
-                        val t = tracksArr.getJSONObject(i)
-                        trackList.add(
-                            DeezerAlbumTrackInfo(
-                                id = t.getLong("id"),
-                                title = t.optString("title", ""),
-                                trackPosition = t.optInt("track_position", 0),
-                                diskNumber = t.optInt("disk_number", 1)
-                            )
-                        )
-                    }
-                }
-
-                // Se l'album contiene più di 25 tracce (limite standard dell'endpoint /album/{id}),
-                // interroga l'endpoint dedicato /album/{id}/tracks?limit=300 per caricare l'intera tracklist
-                if (nbTracks > trackList.size) {
-                    val fullTracks = fetchAllAlbumTracks(albumId)
-                    if (fullTracks.isNotEmpty()) {
-                        trackList = fullTracks.toMutableList()
-                    }
-                }
-
-                Result.success(
-                    DeezerAlbumDetail(
-                        id = albumId,
-                        title = title,
-                        albumArtist = albumArtist,
-                        releaseDate = releaseDate,
-                        recordType = recordType,
-                        genre = genreName,
-                        coverXl = coverXl,
-                        tracks = trackList
-                    )
-                )
             }
+
+            val nbTracks = json.optInt("nb_tracks", 0)
+            var trackList = mutableListOf<DeezerAlbumTrackInfo>()
+            val tracksObj = json.optJSONObject("tracks")
+            if (tracksObj != null && tracksObj.has("data")) {
+                val tracksArr = tracksObj.getJSONArray("data")
+                for (i in 0 until tracksArr.length()) {
+                    val t = tracksArr.getJSONObject(i)
+                    trackList.add(
+                        DeezerAlbumTrackInfo(
+                            id = t.getLong("id"),
+                            title = t.optString("title", ""),
+                            trackPosition = t.optInt("track_position", 0),
+                            diskNumber = t.optInt("disk_number", 1)
+                        )
+                    )
+                }
+            }
+
+            // Se l'album contiene più di 25 tracce (limite standard dell'endpoint /album/{id}),
+            // interroga l'endpoint dedicato /album/{id}/tracks?limit=300 per caricare l'intera tracklist
+            if (nbTracks > trackList.size) {
+                val fullTracks = fetchAllAlbumTracks(albumId)
+                if (fullTracks.isNotEmpty()) {
+                    trackList = fullTracks.toMutableList()
+                }
+            }
+
+            val detail = DeezerAlbumDetail(
+                id = albumId,
+                title = title,
+                albumArtist = albumArtist,
+                releaseDate = releaseDate,
+                recordType = recordType,
+                genre = genreName,
+                coverXl = coverXl,
+                tracks = trackList
+            )
+            if (albumDetailCache.size >= 256) {
+                albumDetailCache.clear()
+            }
+            albumDetailCache[albumId] = detail
+            Result.success(detail)
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -385,38 +390,26 @@ class DeezerApiClient(
         }
     }
 
-    private fun fetchAllAlbumTracks(albumId: Long): List<DeezerAlbumTrackInfo> {
+    private suspend fun fetchAllAlbumTracks(albumId: Long): List<DeezerAlbumTrackInfo> {
         return try {
             val url = "$baseUrl/album/$albumId/tracks?limit=300"
-            val request = Request.Builder()
-                .url(url)
-                .header("User-Agent", userAgent)
-                .get()
-                .build()
+            val json = executeJsonGetWithRetry(url) ?: return emptyList()
+            if (!json.has("data")) return emptyList()
 
-            client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) return emptyList()
-                val body = response.body?.string().orEmpty()
-                if (body.isBlank()) return emptyList()
-
-                val json = JSONObject(body)
-                if (!json.has("data")) return emptyList()
-
-                val dataArr = json.getJSONArray("data")
-                val list = mutableListOf<DeezerAlbumTrackInfo>()
-                for (i in 0 until dataArr.length()) {
-                    val t = dataArr.getJSONObject(i)
-                    list.add(
-                        DeezerAlbumTrackInfo(
-                            id = t.getLong("id"),
-                            title = t.optString("title", ""),
-                            trackPosition = t.optInt("track_position", 0),
-                            diskNumber = t.optInt("disk_number", 1)
-                        )
+            val dataArr = json.getJSONArray("data")
+            val list = mutableListOf<DeezerAlbumTrackInfo>()
+            for (i in 0 until dataArr.length()) {
+                val t = dataArr.getJSONObject(i)
+                list.add(
+                    DeezerAlbumTrackInfo(
+                        id = t.getLong("id"),
+                        title = t.optString("title", ""),
+                        trackPosition = t.optInt("track_position", 0),
+                        diskNumber = t.optInt("disk_number", 1)
                     )
-                }
-                list
+                )
             }
+            list
         } catch (_: Exception) {
             emptyList()
         }
@@ -429,61 +422,42 @@ class DeezerApiClient(
     suspend fun getTrackDetail(trackId: Long): Result<DeezerTrackDetail> = withContext(Dispatchers.IO) {
         try {
             val url = "$baseUrl/track/$trackId"
-            val request = Request.Builder()
-                .url(url)
-                .header("User-Agent", userAgent)
-                .get()
-                .build()
+            val json = executeJsonGetWithRetry(url)
+                ?: return@withContext Result.failure(IOException("Risposta vuota da Deezer track API"))
 
-            client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    return@withContext Result.failure(IOException("Errore Deezer track API HTTP ${response.code}"))
-                }
-                val body = response.body?.string().orEmpty()
-                if (body.isBlank()) {
-                    return@withContext Result.failure(IOException("Risposta vuota da Deezer track API"))
-                }
+            val id = json.getLong("id")
+            val title = json.optString("title", "")
+            val titleShort = json.optString("title_short", title)
+            val trackPosition = json.optInt("track_position", 0)
+            val diskNumber = json.optInt("disk_number", 1)
+            val duration = json.optLong("duration", 0L)
+            val releaseDate = json.optString("release_date")?.takeIf { it.isNotBlank() }
 
-                val json = JSONObject(body)
-                if (json.has("error")) {
-                    val err = json.getJSONObject("error").optString("message", "Errore Deezer track")
-                    return@withContext Result.failure(IOException(err))
-                }
+            val albumObj = json.optJSONObject("album")
+            val albumId = albumObj?.optLong("id", 0L) ?: 0L
+            val albumTitle = albumObj?.optString("title", "").orEmpty()
+            val coverXl = albumObj?.optString("cover_xl")?.takeIf { it.isNotBlank() }
+                ?: albumObj?.optString("cover_big")?.takeIf { it.isNotBlank() }
+                ?: albumObj?.optString("cover_medium")?.takeIf { it.isNotBlank() }
 
-                val id = json.getLong("id")
-                val title = json.optString("title", "")
-                val titleShort = json.optString("title_short", title)
-                val trackPosition = json.optInt("track_position", 0)
-                val diskNumber = json.optInt("disk_number", 1)
-                val duration = json.optLong("duration", 0L)
-                val releaseDate = json.optString("release_date")?.takeIf { it.isNotBlank() }
+            val artistObj = json.optJSONObject("artist")
+            val artistName = artistObj?.optString("name", "").orEmpty()
 
-                val albumObj = json.optJSONObject("album")
-                val albumId = albumObj?.optLong("id", 0L) ?: 0L
-                val albumTitle = albumObj?.optString("title", "").orEmpty()
-                val coverXl = albumObj?.optString("cover_xl")?.takeIf { it.isNotBlank() }
-                    ?: albumObj?.optString("cover_big")?.takeIf { it.isNotBlank() }
-                    ?: albumObj?.optString("cover_medium")?.takeIf { it.isNotBlank() }
-
-                val artistObj = json.optJSONObject("artist")
-                val artistName = artistObj?.optString("name", "").orEmpty()
-
-                Result.success(
-                    DeezerTrackDetail(
-                        id = id,
-                        title = title,
-                        titleShort = titleShort,
-                        trackPosition = trackPosition,
-                        diskNumber = diskNumber,
-                        duration = duration,
-                        releaseDate = releaseDate,
-                        albumId = albumId,
-                        albumTitle = albumTitle,
-                        artistName = artistName,
-                        coverXl = coverXl
-                    )
+            Result.success(
+                DeezerTrackDetail(
+                    id = id,
+                    title = title,
+                    titleShort = titleShort,
+                    trackPosition = trackPosition,
+                    diskNumber = diskNumber,
+                    duration = duration,
+                    releaseDate = releaseDate,
+                    albumId = albumId,
+                    albumTitle = albumTitle,
+                    artistName = artistName,
+                    coverXl = coverXl
                 )
-            }
+            )
         } catch (e: Exception) {
             Result.failure(e)
         }

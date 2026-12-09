@@ -1,6 +1,6 @@
 # 🎵 MusiCal — Lettore Musicale Nativo per Android 16
 
-![Versione](https://img.shields.io/badge/versione-0.3.4-8B5CF6)
+![Versione](https://img.shields.io/badge/versione-0.3.5-8B5CF6)
 ![Android](https://img.shields.io/badge/Android-16%20(API%2036)-7C3AED)
 ![Kotlin](https://img.shields.io/badge/Kotlin-2.1.0-A855F7)
 ![Jetpack Compose](https://img.shields.io/badge/UI-Jetpack%20Compose%20%2B%20Material%203-C084FC)
@@ -70,9 +70,9 @@ app/src/main/java/com/example/musicplayer/
 
 ## 📲 Download APK
 
-Per installare subito **MusiCal v0.3.4** su un dispositivo con **Android 16**, scarica l'APK dalla pagina [**Releases**](https://github.com/PublicGiu/MusiCal/releases/tag/v0.3.4):
+Per installare subito **MusiCal v0.3.5** su un dispositivo con **Android 16**, scarica l'APK dalla pagina [**Releases**](https://github.com/PublicGiu/MusiCal/releases/tag/v0.3.5):
 
-👉 **[Scarica MusiCal-v0.3.4.apk](https://github.com/PublicGiu/MusiCal/releases/download/v0.3.4/MusiCal-v0.3.4.apk)**
+👉 **[Scarica MusiCal-v0.3.5.apk](https://github.com/PublicGiu/MusiCal/releases/download/v0.3.5/MusiCal-v0.3.5.apk)**
 
 ---
 

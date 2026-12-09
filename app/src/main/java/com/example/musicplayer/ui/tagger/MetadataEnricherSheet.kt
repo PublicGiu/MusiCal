@@ -148,7 +148,7 @@ fun MetadataEnricherSheet(
     onApplyTrack: (AudioTrack, EnrichedMetadata, EnricherOptions) -> Unit,
     onApplyAlbum: (Album, Map<Long, EnrichedMetadata>, EnricherOptions) -> Unit,
     onSelectCandidate: (AudioTrack, DeezerSearchTrack, EnricherOptions) -> Unit = { _, _, _ -> },
-    onCustomSearch: (AudioTrack, String, String) -> Unit = { _, _, _ -> },
+    onCustomSearch: (AudioTrack, String, String, EnricherOptions) -> Unit = { _, _, _, _ -> },
     onToggleAlbumSeparationMode: ((Boolean) -> Unit)? = null,
     onEditTrackFromAlbum: (AudioTrack, EnricherUiState.ReviewAlbum) -> Unit = { _, _ -> },
     onConfirmTrackEditInAlbum: (AudioTrack, EnrichedMetadata, EnricherOptions) -> Unit = { _, _, _ -> },
@@ -323,11 +323,11 @@ fun MetadataEnricherSheet(
                                 onApplyTrack(state.track, editedEnriched, options)
                             }
                         },
-                        onSelectCandidate = { candidate ->
-                            onSelectCandidate(state.track, candidate, state.options)
+                        onSelectCandidate = { candidate, currentOptions ->
+                            onSelectCandidate(state.track, candidate, currentOptions)
                         },
-                        onCustomSearch = { title, artist ->
-                            onCustomSearch(state.track, title, artist)
+                        onCustomSearch = { title, artist, currentOptions ->
+                            onCustomSearch(state.track, title, artist, currentOptions)
                         }
                     )
                 }
@@ -407,8 +407,8 @@ private fun ReviewTrackContent(
     isSubWindowOfAlbum: Boolean = false,
     onCancel: () -> Unit,
     onApply: (EnrichedMetadata, EnricherOptions) -> Unit,
-    onSelectCandidate: (DeezerSearchTrack) -> Unit,
-    onCustomSearch: (String, String) -> Unit
+    onSelectCandidate: (DeezerSearchTrack, EnricherOptions) -> Unit,
+    onCustomSearch: (String, String, EnricherOptions) -> Unit
 ) {
     val context = LocalContext.current
     var options by remember(initialOptions) { mutableStateOf(initialOptions) }
@@ -836,7 +836,7 @@ private fun ReviewTrackContent(
                         }
                         Spacer(modifier = Modifier.height(8.dp))
                         Button(
-                            onClick = { onCustomSearch(customSearchTitle, customSearchArtist) },
+                            onClick = { onCustomSearch(customSearchTitle, customSearchArtist, options) },
                             modifier = Modifier.align(Alignment.End)
                         ) {
                             Text(stringResource(R.string.autotag_search_deezer_button))
@@ -857,7 +857,7 @@ private fun ReviewTrackContent(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .padding(vertical = 3.dp)
-                                        .clickable { onSelectCandidate(candidate) }
+                                        .clickable { onSelectCandidate(candidate, options) }
                                 ) {
                                     Row(
                                         modifier = Modifier.padding(8.dp),
@@ -902,7 +902,7 @@ private fun ReviewTrackContent(
                                             )
                                         }
                                         FilledTonalButton(
-                                            onClick = { onSelectCandidate(candidate) },
+                                            onClick = { onSelectCandidate(candidate, options) },
                                             modifier = Modifier.padding(start = 6.dp)
                                         ) {
                                             Text(stringResource(R.string.autotag_use_candidate))
@@ -1005,7 +1005,14 @@ private fun ReviewTrackContent(
             label = stringResource(R.string.autotag_opt_normalize_title),
             subtitle = stringResource(R.string.autotag_opt_normalize_title_sub),
             checked = options.normalizeAlbum,
-            onCheckedChange = { options = options.copy(normalizeAlbum = it) }
+            onCheckedChange = { normalize ->
+                val prevAutoAlbum = enriched.resolveAlbumForNormalization(options.normalizeAlbum)
+                val nextAutoAlbum = enriched.resolveAlbumForNormalization(normalize)
+                if (editedAlbum.trim().equals(prevAutoAlbum.trim(), ignoreCase = true)) {
+                    editedAlbum = nextAutoAlbum
+                }
+                options = options.copy(normalizeAlbum = normalize)
+            }
         )
 
         OptionSwitch(
@@ -1123,18 +1130,18 @@ private fun ReviewAlbumContent(
     ) {
         val yr = yearStr.trim().toIntOrNull()
         val gn = genreStr.trim().takeIf { it.isNotBlank() }
-        currentTracksEnriched = currentTracksEnriched.mapValues { (_, meta) ->
+        currentTracksEnriched = currentTracksEnriched.mapValues { (trackId, meta) ->
             var updated = if (!isSeparationMode) {
                 meta.copy(
                     album = title.trim().ifBlank { meta.album },
                     albumArtist = artist.trim().ifBlank { meta.albumArtist },
-                    releaseYear = yr ?: meta.releaseYear,
-                    genre = gn ?: meta.genre
+                    releaseYear = yr,
+                    genre = gn
                 )
             } else {
                 meta
             }
-            if (coverBytes != null) {
+            if (coverBytes != null && (!isSeparationMode || trackId !in state.manuallyEditedTrackIds)) {
                 updated = updated.copy(coverBytes = coverBytes, coverUrl = null)
             }
             updated
@@ -1144,8 +1151,12 @@ private fun ReviewAlbumContent(
     LaunchedEffect(tracksEnriched, state.customAlbumCoverBytes) {
         val customCover = customAlbumCoverBytes
         currentTracksEnriched = if (customCover != null) {
-            tracksEnriched.mapValues { (_, meta) ->
-                meta.copy(coverBytes = customCover, coverUrl = null)
+            tracksEnriched.mapValues { (trackId, meta) ->
+                if (!isSeparationMode || trackId !in state.manuallyEditedTrackIds) {
+                    meta.copy(coverBytes = customCover, coverUrl = null)
+                } else {
+                    meta
+                }
             }
         } else {
             tracksEnriched
@@ -1598,7 +1609,26 @@ private fun ReviewAlbumContent(
                 label = stringResource(R.string.autotag_opt_normalize_title),
                 subtitle = stringResource(R.string.autotag_opt_normalize_album_sub),
                 checked = options.normalizeAlbum,
-                onCheckedChange = { options = options.copy(normalizeAlbum = it) }
+                onCheckedChange = { normalize ->
+                    val rawRefTitle = firstEnriched?.rawAlbum?.takeIf { it.isNotBlank() }
+                        ?: firstEnriched?.album
+                        ?: album.title
+                    val prevAutoTitle = if (options.normalizeAlbum) {
+                        QuerySanitizer.normalizeAlbumTitle(rawRefTitle).ifBlank { rawRefTitle }
+                    } else {
+                        rawRefTitle
+                    }
+                    val nextAutoTitle = if (normalize) {
+                        QuerySanitizer.normalizeAlbumTitle(rawRefTitle).ifBlank { rawRefTitle }
+                    } else {
+                        rawRefTitle
+                    }
+                    options = options.copy(normalizeAlbum = normalize)
+                    if (editedAlbumTitle.trim().equals(prevAutoTitle.trim(), ignoreCase = true)) {
+                        editedAlbumTitle = nextAutoTitle
+                        updateTracksWithCurrentCustomizations(title = nextAutoTitle)
+                    }
+                }
             )
         }
 
@@ -1637,19 +1667,23 @@ private fun ReviewAlbumContent(
                     }
                     val yr = editedAlbumYear.trim().toIntOrNull()
                     val gn = editedAlbumGenre.trim().takeIf { it.isNotBlank() }
-                    val finalMap = currentTracksEnriched.mapValues { (_, meta) ->
+                    val finalMap = currentTracksEnriched.mapValues { (trackId, meta) ->
                         if (!isSeparationMode) {
+                            val resolvedAlbum = editedAlbumTitle.trim().ifBlank { meta.album }
                             meta.copy(
-                                album = editedAlbumTitle.trim().ifBlank { meta.album },
+                                album = resolvedAlbum,
                                 albumArtist = editedAlbumArtist.trim().ifBlank { meta.albumArtist },
-                                releaseYear = yr ?: meta.releaseYear,
-                                genre = gn ?: meta.genre,
+                                releaseYear = yr,
+                                genre = gn,
                                 coverBytes = customAlbumCoverBytes?.takeIf { it.isNotEmpty() }
                                     ?: meta.coverBytes?.takeIf { it.isNotEmpty() }
                                     ?: sharedCoverBytes,
-                                coverUrl = if (customAlbumCoverBytes != null) null else (meta.coverUrl?.takeIf { it.isNotBlank() } ?: sharedCoverUrl)
+                                coverUrl = if (customAlbumCoverBytes != null) null else (meta.coverUrl?.takeIf { it.isNotBlank() } ?: sharedCoverUrl),
+                                isUnreleased = isUnreleasedAlbumTitle(resolvedAlbum)
                             )
-                        } else if (customAlbumCoverBytes != null && customAlbumCoverBytes!!.isNotEmpty()) {
+                        } else if (customAlbumCoverBytes != null && customAlbumCoverBytes!!.isNotEmpty() &&
+                            trackId !in state.manuallyEditedTrackIds
+                        ) {
                             meta.copy(coverBytes = customAlbumCoverBytes, coverUrl = null)
                         } else {
                             meta
